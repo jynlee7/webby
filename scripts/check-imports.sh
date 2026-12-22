@@ -27,7 +27,11 @@ allowed_for() {
       # CoreServices: FSEvents watches the user skins folder for hot reload (plan.md §5.4.8).
       # Observation: @Observable models such as LibraryModel (its plugin ships with the CLT).
       # WebKit: the locked-down Compiled view, app-only and never used by WebbyCore.
-      printf '%s\n' "AppKit SwiftUI Foundation CoreGraphics CoreServices OSLog Carbon Observation UniformTypeIdentifiers WebbyCore WebbySkinArchive WebKit"
+      printf '%s\n' "AppKit SwiftUI Foundation CoreGraphics CoreServices OSLog Carbon Observation UniformTypeIdentifiers WebbyCore WebbyVoice WebbySkinArchive WebKit"
+      ;;
+    WebbyVoice)
+      # Voice capture and transcription depend only on Core (plan.md Step 12).
+      printf '%s\n' "Foundation WebbyCore AVFAudio Speech"
       ;;
     WebbyBridge)
       printf '%s\n' "Foundation WebbyCore"
@@ -44,6 +48,9 @@ allowed_for() {
       # Darwin/Glibc are platform shims used behind #if canImport.
       printf '%s\n' "Testing Foundation CoreGraphics WebbyCore Darwin Glibc"
       ;;
+    WebbyVoiceTests)
+      printf '%s\n' "Testing Foundation WebbyCore WebbyVoice AVFAudio Speech"
+      ;;
     WebbySkinArchiveTests)
       printf '%s\n' "Testing Foundation CryptoKit WebbyCore WebbySkinArchive ZIPFoundation"
       ;;
@@ -52,7 +59,7 @@ allowed_for() {
       ;;
     WebbyTests)
       # WebKit is allowed only for direct compiled-view configuration and security tests.
-      printf '%s\n' "Testing Foundation AppKit SwiftUI Webby WebbyCore WebKit"
+      printf '%s\n' "Testing Foundation AppKit SwiftUI Webby WebbyCore WebbyVoice WebKit"
       ;;
     *)
       return 1
