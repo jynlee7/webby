@@ -174,7 +174,7 @@ check_webbycore_dependencies() {
     }
   ')"
 
-  if printf '%s' "$deps" | grep -Eq '\.(product|package)[[:space:]]*\('; then
+  if grep -Eq '\.(product|package)[[:space:]]*\(' <<< "$deps"; then
     report "$package: WebbyCore must not declare a third-party package dependency"
     return 0
   fi
