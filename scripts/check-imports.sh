@@ -31,7 +31,7 @@ allowed_for() {
       ;;
     WebbyVoice)
       # Voice capture and transcription depend only on Core (plan.md Step 12).
-      printf '%s\n' "Foundation WebbyCore AVFAudio Speech"
+      printf '%s\n' "Foundation WebbyCore AVFAudio Speech os"
       ;;
     WebbyBridge)
       printf '%s\n' "Foundation WebbyCore"
