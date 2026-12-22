@@ -2463,6 +2463,13 @@ CI uses a floating macOS image and prints versions; it does not pin the older do
 
 Keep repeated-redaction idempotence separate after #67, with a regression for no second save/count. Keep #20 open for credentials, protected release execution and clean-machine evidence. Once #65 lands, revise the old no-Keychain assertion to explain the already-matching service. Do not reopen completed PR #64, merge any PR, call a provider, reset user permissions, or publish these planning changes without the next authorized step.
 
+**Issue #22 readiness check (2026-12-22).**
+
+- **Dependencies satisfied:** #58 and #66 are merged (`main@95198e9`). #67 is merged too. The D1-D8 plan needs no rebase of its own allowlists, but the file names remain proposed.
+- **Overlap with open PR #65:** #65 changes `mac/Package.swift`, `scripts/check-imports.sh`, `AppDelegate.swift`, `NotesController.swift`, `SettingsWindow.swift` and `StatusMenu.swift`. D1 (target/imports) and the app-integration tasks overlap those files. D2 and D3 add only new `WebbyVoice` files. Recommended: merge #65 first, then branch #22 from updated `main`; do not start D1/D4-D8 before that merge.
+- **Unapproved decisions still blocking implementation:** Cancel keeps committed final text and discards pending hypotheses; append at current editor end; 120-second limit and under 8 MiB app-owned audio; defer `SpeechTranscriber`/`AssetInventory` per Step 11a's cut line. D1 waits on capacity/limit and append/Cancel approval; D4-D8 wait on the recognition decision. A separate Mac is still needed for permission, hardware indicator and transcript evidence.
+- **Not started:** no #22 branch, PR or source changes exist. This note records planning only.
+
 ### Step 11a: voice foundation and on-device dictation (no network)
 
 - **Size:** M.
