@@ -259,7 +259,7 @@ public final class PCMConverter {
             }
 
             var error: NSError?
-            let succeeded = converter.convert(
+            let status = converter.convert(
                 to: outputBuffer,
                 error: &error
             ) { _, status in
@@ -270,7 +270,7 @@ public final class PCMConverter {
                 status.pointee = endOfStream ? .endOfStream : .noDataNow
                 return nil
             }
-            guard succeeded else {
+            guard status != .error, error == nil else {
                 throw ConversionError.conversionFailed
             }
 
@@ -283,7 +283,7 @@ public final class PCMConverter {
                     contentsOf: UnsafeBufferPointer(start: channel, count: produced)
                 )
             }
-            if produced < outputCapacity {
+            if status != .haveData || produced < outputCapacity {
                 break
             }
         }
