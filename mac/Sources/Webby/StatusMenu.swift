@@ -14,6 +14,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let openLibrary: @MainActor () -> Void
     private let openSettings: @MainActor () -> Void
     private let openAgent: @MainActor () -> Void
+    private let importSkin: @MainActor () -> Void
+    private let revealSkinsFolder: @MainActor () -> Void
     private let showMoveToApplications: @MainActor () -> Void
 
     init(
@@ -21,12 +23,16 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         openLibrary: @escaping @MainActor () -> Void,
         openSettings: @escaping @MainActor () -> Void,
         openAgent: @escaping @MainActor () -> Void = {},
+        importSkin: @escaping @MainActor () -> Void,
+        revealSkinsFolder: @escaping @MainActor () -> Void,
         showMoveToApplications: @escaping @MainActor () -> Void
     ) {
         self.notes = notes
         self.openLibrary = openLibrary
         self.openSettings = openSettings
         self.openAgent = openAgent
+        self.importSkin = importSkin
+        self.revealSkinsFolder = revealSkinsFolder
         self.showMoveToApplications = showMoveToApplications
         super.init()
         menu.autoenablesItems = false
@@ -96,6 +102,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         }
 
         menu.addItem(ActionMenuItem("Open Library", key: "l", run: openLibrary))
+        menu.addItem(ActionMenuItem("Import Skin…", run: importSkin))
+        menu.addItem(ActionMenuItem("Reveal Skins Folder", run: revealSkinsFolder))
         menu.addItem(ActionMenuItem("Settings…", key: ",", run: openSettings))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Webby", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))

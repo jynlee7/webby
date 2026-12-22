@@ -15,7 +15,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let hotkeys: Hotkeys
     private let permission: AccessibilityPermission
     private let general: GeneralSettingsModel
+    private let chrome: ChromeSettingsModel
     private let notes: NotesController
+    private let skins: SkinStore
     private let queryRules = QueryRulesSettingsModel()
     private let agent = AgentSettingsModel()
     private let credentials: KeychainCredentialStore
@@ -23,20 +25,22 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     /// True while the recorder is for the agent shortcut rather than New Note.
     private var recordingAgent = false
 
-    /// Incognito access per connected Chrome profile, shown in General.
-    var chromeIncognitoAccess: @MainActor () -> [String: Bool] = { [:] }
-
     init(
         settings: SettingsStore,
         notes: NotesController,
+        skins: SkinStore,
+        importSkin: @escaping @MainActor () -> Void,
         hotkeys: Hotkeys,
         permission: AccessibilityPermission,
+        chrome: ChromeSettingsModel,
         storedShortcutProblem: String?,
         credentials: KeychainCredentialStore = KeychainCredentialStore()
     ) {
         self.settings = settings
+        self.chrome = chrome
         self.credentials = credentials
         self.notes = notes
+        self.skins = skins
         self.hotkeys = hotkeys
         self.permission = permission
         general = GeneralSettingsModel(
@@ -53,12 +57,26 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         item.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
         tabs.addTabViewItem(item)
 
+        let appearance = NSHostingController(rootView: AppearanceSettingsView(store: skins, importSkin: importSkin))
+        appearance.sizingOptions = [.preferredContentSize]
+        let appearanceItem = NSTabViewItem(viewController: appearance)
+        appearanceItem.label = "Appearance"
+        appearanceItem.image = NSImage(systemSymbolName: "paintpalette", accessibilityDescription: nil)
+        tabs.addTabViewItem(appearanceItem)
+
         let queryHosting = NSHostingController(rootView: QueryRulesSettingsView(model: queryRules))
         queryHosting.sizingOptions = [.preferredContentSize]
         let queryItem = NSTabViewItem(viewController: queryHosting)
         queryItem.label = "Pages"
         queryItem.image = NSImage(systemSymbolName: "globe", accessibilityDescription: nil)
         tabs.addTabViewItem(queryItem)
+
+        let chromeHosting = NSHostingController(rootView: ChromeSettingsView(model: chrome))
+        chromeHosting.sizingOptions = [.preferredContentSize]
+        let chromeItem = NSTabViewItem(viewController: chromeHosting)
+        chromeItem.label = "Chrome"
+        chromeItem.image = NSImage(systemSymbolName: "puzzlepiece.extension", accessibilityDescription: nil)
+        tabs.addTabViewItem(chromeItem)
 
         let agentHosting = NSHostingController(rootView: AgentSettingsView(model: agent))
         agentHosting.sizingOptions = [.preferredContentSize]
@@ -97,6 +115,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         queryRules.add = { [weak self] in self?.addQueryRule() }
         queryRules.remove = { [weak self] row in self?.removeQueryRule(row) }
         queryRules.convert = { [weak self] row in self?.convertQueryRule(row) }
+        chrome.copyPath = { [weak self] in
+            guard let folder = self?.chrome.extensionFolder else { return }
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(folder.path, forType: .string)
+        }
+        chrome.revealFolder = { [weak self] in
+            guard let folder = self?.chrome.extensionFolder else { return }
+            NSWorkspace.shared.activateFileViewerSelecting([folder])
+        }
         // The window lives as long as the app, so the observer is never removed.
         notes.addLibraryObserver { [weak self] in self?.refreshQueryRules() }
         refresh()
@@ -140,7 +168,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             agent.hotkeyFailed = agentStatus.isFailure
         }
         general.accessibilityTrusted = permission.isTrusted
-        general.chromeIncognito = GeneralSettingsModel.incognitoSummary(chromeIncognitoAccess())
         if case .readOnly(let problem) = settings.mode {
             general.storageProblem = SettingsError.readOnly(problem).localizedDescription
         } else {
@@ -148,6 +175,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         }
         queryRules.storageProblem = general.storageProblem
         refreshQueryRules()
+        chrome.refresh()
     }
 
     // MARK: AI
@@ -396,16 +424,6 @@ final class GeneralSettingsModel {
     var storedShortcutProblem: String?
     var storageProblem: String?
     var accessibilityTrusted = false
-    /// "Allowed", "Not allowed", "Differs by profile", or nil when no profile is connected.
-    var chromeIncognito: String?
-
-    static func incognitoSummary(_ access: [String: Bool]) -> String? {
-        let values = Set(access.values)
-        guard let only = values.first else { return nil }
-        guard values.count == 1 else { return "Differs by profile" }
-        return only ? "Allowed" : "Not allowed"
-    }
-
     @ObservationIgnored var startRecording: @MainActor () -> Void = {}
     @ObservationIgnored var stopRecording: @MainActor () -> Void = {}
     @ObservationIgnored var resetShortcut: @MainActor () -> Void = {}
@@ -459,14 +477,6 @@ private struct GeneralSettingsView: View {
                         Button("Open System Settings") { model.openAccessibilitySettings() }
                     }
                 }
-            }
-
-            Section("Chrome") {
-                LabeledContent("Extension in Incognito") {
-                    Text(model.chromeIncognito ?? "Not connected")
-                }
-                note("Incognito windows show only notes for Chrome itself. Web notes never appear there.",
-                     failure: false)
             }
 
             if let problem = model.storageProblem {

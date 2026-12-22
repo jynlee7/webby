@@ -12,20 +12,28 @@ final class NoteModel {
     var collapsed: Bool
     var isEditable: Bool
     var themes: NoteThemes
+    /// The note's saved palette slot and decoration choice.
+    var appearance: NoteAppearance?
     /// Bumped to move keyboard focus into the text.
     var focusRequest = 0
     /// Where the note can stick in the current context ("This page", each parent path,
     /// "Whole site", "This app"), and the choice its anchor matches.
     var scopes: [NoteScope] = []
     var selectedScope: Int?
+    /// Re-attached after a Chrome restart by its page address and not yet confirmed.
+    var restored = false
 
     @ObservationIgnored var onTextChange: @MainActor () -> Void = {}
     @ObservationIgnored var onToggleCollapsed: @MainActor () -> Void = {}
     @ObservationIgnored var onHide: @MainActor () -> Void = {}
     @ObservationIgnored var onTrash: @MainActor () -> Void = {}
     @ObservationIgnored var onDone: @MainActor () -> Void = {}
+    @ObservationIgnored var onSelectPalette: @MainActor (Int?) -> Void = { _ in }
+    @ObservationIgnored var onSetDecorationHidden: @MainActor (Bool) -> Void = { _ in }
     @ObservationIgnored var onResizeEnded: @MainActor () -> Void = {}
-    @ObservationIgnored var onScope: @MainActor (WebbyCore.Anchor) -> Void = { _ in }
+    @ObservationIgnored var onScope: @MainActor (NoteScope.Choice) -> Void = { _ in }
+    @ObservationIgnored var onKeepRestored: @MainActor () -> Void = {}
+    @ObservationIgnored var onMoveToClosedTabs: @MainActor () -> Void = {}
 
     init(id: UUID, text: String, collapsed: Bool, isEditable: Bool, themes: NoteThemes) {
         self.id = id
@@ -50,7 +58,7 @@ final class NoteModel {
     /// so a page anchor stored without a query is never rewritten by accident.
     func chooseScope(at index: Int) {
         guard index != selectedScope, scopes.indices.contains(index) else { return }
-        onScope(scopes[index].anchor)
+        onScope(scopes[index].choice)
     }
 }
 
@@ -58,12 +66,19 @@ final class NoteModel {
 /// `webbyTheme` and none hard-codes styling.
 struct NoteRootView: View {
     let model: NoteModel
+    let assets: SkinAssetCache
 
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        NoteView(model: model)
-            .environment(\.webbyTheme, model.themes.theme(for: scheme))
+        let theme = model.themes.theme(for: scheme)
+        ZStack {
+            DecorationView(decoration: theme.decoration)
+            NoteView(model: model)
+                .padding(Geometry.decorationMargin)
+        }
+        .environment(\.webbyTheme, theme)
+        .environment(\.skinAssetCache, assets)
     }
 }
 
@@ -72,12 +87,21 @@ struct NoteView: View {
     /// `webby.clear`) still need a row for collapse, ⋯ and close.
     static let minimumControlRowHeight = 28.0
 
+    /// The smallest panel: the minimum note plus the decoration margin on every side.
+    static let minimumPanelSize = CGSize(
+        width: OverlayPlanner.minimumNoteSize.width + 2 * Geometry.decorationMargin,
+        height: OverlayPlanner.minimumNoteSize.height + 2 * Geometry.decorationMargin
+    )
+
     let model: NoteModel
 
     @Environment(\.webbyTheme) private var theme
+    @Environment(\.colorScheme) private var scheme
     @State private var hovering = false
 
     private var surface: ResolvedSurface { theme.surface }
+
+    private var palette: RGBAColor? { theme.selectedPaletteColor }
 
     private var shape: RoundedRectangle {
         RoundedRectangle(cornerRadius: surface.cornerRadius, style: .continuous)
@@ -101,6 +125,13 @@ struct NoteView: View {
                     VisualEffectBackground(material: material, cornerRadius: surface.cornerRadius)
                 }
                 Color(surface.fill)
+                // The selected slot over the surface: the pair the contrast checks measure.
+                if let palette {
+                    Color(palette)
+                }
+                if let image = surface.image {
+                    SurfaceArtwork(image: image, tint: palette)
+                }
                 if model.collapsed {
                     Color(theme.collapsed.fill)
                 }
@@ -137,6 +168,10 @@ struct NoteView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+            if model.restored {
+                restoredBadge
+            }
+
             Menu {
                 if model.scopes.count > 1 {
                     Menu("Stick To") {
@@ -150,6 +185,10 @@ struct NoteView: View {
                     Divider()
                 }
                 Button("Hide Here", action: model.onHide)
+                if model.themes.paletteSlotCount > 0 || model.themes.hasDecoration {
+                    Divider()
+                    skinItems
+                }
                 Divider()
                 Button("Move to Trash", action: model.onTrash)
             } label: {
@@ -170,7 +209,67 @@ struct NoteView: View {
         }
         .padding(.horizontal, 6)
         .frame(height: controlRowHeight)
-        .background(model.collapsed ? Color.clear : Color(theme.header.fill))
+        .background {
+            if surface.image != nil {
+                // Titles and collapsed first lines need the same measured backing
+                // as body text. Transparent header fills otherwise expose artwork.
+                Color(theme.textBacking(page: scheme == .dark ? .dark : .light))
+                    .allowsHitTesting(false)
+            } else {
+                model.collapsed ? Color.clear : Color(theme.header.fill)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var skinItems: some View {
+        let themes = model.themes
+        if themes.paletteSlotCount > 0 {
+            // The resolver's slot, so a saved index past the end of a shrunken palette
+            // checks Color 1, which is the color it shows.
+            let saved = model.appearance?.paletteIndex
+            let selected = saved == nil ? nil : themes.light.selectedIndex
+            Menu("Color") {
+                Toggle("Skin Default", isOn: Binding(get: { saved == nil }, set: { _ in model.onSelectPalette(nil) }))
+                Divider()
+                ForEach(0..<themes.paletteSlotCount, id: \.self) { index in
+                    Toggle("Color \(index + 1)", isOn: Binding(get: { selected == index }, set: { _ in model.onSelectPalette(index) }))
+                }
+            }
+        }
+        if themes.hasDecoration {
+            Toggle("Show Decoration", isOn: Binding(
+                get: { !(model.appearance?.hideDecoration ?? false) },
+                set: { model.onSetDecorationHidden(!$0) }
+            ))
+        }
+    }
+
+    /// Decision: the header shows the note's first line, not a scope label, so the badge
+    /// is its own label after the title instead of "· RESTORED" appended to a scope. It
+    /// uses the moodboard's scope style (mono caps, 10.5 pt, wide tracking, the icon ink)
+    /// and is a real control (design.md principle 6), with text rather than colour alone.
+    /// It appears without animation (principle 4) and never covers the title or icons.
+    private var restoredBadge: some View {
+        Menu {
+            Button("Keep on This Tab", action: model.onKeepRestored)
+            Button("Move to Closed Tabs", action: model.onMoveToClosedTabs)
+        } label: {
+            Text("Restored")
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .tracking(0.84)
+                .textCase(.uppercase)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .frame(minHeight: 22)
+        .tint(Color(theme.icons.tint))
+        .foregroundStyle(Color(theme.icons.tint))
+        .help("Restored after Chrome restarted, matched by page address")
+        .accessibilityLabel("Restored after Chrome restarted, matched by page address")
+        .accessibilityHint("Keep the note on this tab, or move it to Closed Tabs.")
+        .disabled(!model.isEditable)
     }
 
     private var content: some View {
@@ -192,6 +291,14 @@ struct NoteView: View {
                     .accessibilityHidden(true)
             }
         }
+        .background {
+            // Artwork is never measured, so text over it sits on the opaque fill the
+            // checks did measure. The artwork shows in the padding around the text.
+            if surface.image != nil {
+                Color(theme.textBacking(page: scheme == .dark ? .dark : .light))
+                    .allowsHitTesting(false)
+            }
+        }
         // The control row already sits above the text, so only padding beyond it applies.
         .padding(.top, max((padding.top ?? 0) - controlRowHeight, 0))
         .padding(.leading, max((padding.left ?? 0) - NoteTextView.lineFragmentPadding, 0))
@@ -199,7 +306,7 @@ struct NoteView: View {
         .padding(.bottom, padding.bottom ?? 0)
         .overlay(alignment: .bottomTrailing) {
             if model.isEditable {
-                ResizeGrip(minimumSize: OverlayPlanner.minimumNoteSize, onEnded: model.onResizeEnded)
+                ResizeGrip(minimumSize: Self.minimumPanelSize, onEnded: model.onResizeEnded)
                     .frame(width: 18, height: 18)
                     .overlay {
                         if theme.resizeHandle.visibility.isShown(hovering: hovering) {

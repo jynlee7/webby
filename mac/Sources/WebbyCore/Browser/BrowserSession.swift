@@ -89,15 +89,47 @@ public struct BrowserSession: Sendable {
               !window.incognito, let bounds = window.bounds,
               Self.matches(bounds, focusedFrame),
               window.tabs.filter(\.active).count == 1,
-              let tab = window.tabs.first(where: \.active),
-              let page = PageURL(string: tab.url, queryRules: queryRules) else { return fallback }
-        return Context(appBundleID: Self.bundleID, page: page, tab: TabRef(
-            browser: Self.bundleID, profile: key, session: identity, tabID: tab.id, windowID: window.id
-        ))
+              let tab = window.tabs.first(where: \.active) else { return fallback }
+        // A verified tab without a page identity (chrome://newtab, a loading tab) still
+        // reports the tab, so "Just this tab" can be offered for it.
+        return Context(
+            appBundleID: Self.bundleID,
+            page: PageURL(string: tab.url, queryRules: queryRules),
+            tab: TabRef(browser: Self.bundleID, profile: key, session: identity, tabID: tab.id, windowID: window.id)
+        )
+    }
+
+    /// The last reported state of a non-incognito tab of the current identity, used to
+    /// create a binding. Its `index` is Chrome's reported position in the window.
+    public func tab(_ ref: TabRef) -> BridgeTab? {
+        guard ref.browser == Self.bundleID, ref.session == identity, let profile = profiles[ref.profile] else { return nil }
+        return profile.windows
+            .first { $0.id == ref.windowID && !$0.incognito }?
+            .tabs.first { $0.id == ref.tabID }
     }
 
     private static func matches(_ bounds: BridgeWindowBounds, _ frame: CGRect) -> Bool {
         abs(Double(bounds.left) - frame.minX) <= 2 && abs(Double(bounds.top) - frame.minY) <= 2
             && abs(Double(bounds.width) - frame.width) <= 2 && abs(Double(bounds.height) - frame.height) <= 2
+    }
+
+    /// The page a previously verified `tab` shows now, for when Chrome reports no
+    /// focused window because Webby is in front. Returns nil unless the same session,
+    /// profile and non-incognito window still have `tab` as their one active tab and no
+    /// other window is focused. The URL is read from the current inventory.
+    public func context(continuing tab: TabRef, queryRules: [QueryRule]) -> Context? {
+        guard tab.browser == Self.bundleID, let identity, tab.session == identity,
+              let profile = profiles[tab.profile],
+              let window = profile.windows.first(where: { $0.id == tab.windowID }),
+              !window.incognito
+        else { return nil }
+        let otherFocused = profiles.contains { key, profile in
+            profile.windows.contains { $0.focused && (key != tab.profile || $0.id != tab.windowID) }
+        }
+        let active = window.tabs.filter(\.active)
+        guard !otherFocused, active.count == 1, let current = active.first, current.id == tab.tabID,
+              let page = PageURL(string: current.url, queryRules: queryRules)
+        else { return nil }
+        return Context(appBundleID: Self.bundleID, page: page, tab: tab)
     }
 }
