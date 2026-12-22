@@ -86,7 +86,7 @@ public final class AudioIngress: @unchecked Sendable {
     /// - Throws: `AudioIngressError.invalidConfiguration` unless `slots`,
     ///   `maxFrames`, and `maxChannels` are all positive and their product
     ///   fits in an `Int`.
-    public init(configuration: Configuration = .defaultConfiguration) throws {
+    public init(configuration: Configuration = AudioIngress.defaultConfiguration) throws {
         guard configuration.slots > 0,
               configuration.maxFrames > 0,
               configuration.maxChannels > 0
