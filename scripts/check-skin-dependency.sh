@@ -39,15 +39,15 @@ else
   if [[ -z "$pin" ]]; then
     report "$resolved: no ZIPFoundation pin; run 'swift package resolve' in mac/"
   else
-    if ! printf '%s' "$pin" | grep -Fq "\"location\" : \"$expected_url\"" \
-       && ! printf '%s' "$pin" | grep -Fq "\"location\": \"$expected_url\""; then
+    if ! grep -Fq "\"location\" : \"$expected_url\"" <<< "$pin" \
+       && ! grep -Fq "\"location\": \"$expected_url\"" <<< "$pin"; then
       report "$resolved: ZIPFoundation resolves from an unexpected location"
     fi
-    if ! printf '%s' "$pin" | grep -Eq '"version"[[:space:]]*:[[:space:]]*"0\.9\.20"'; then
+    if ! grep -Eq '"version"[[:space:]]*:[[:space:]]*"0\.9\.20"' <<< "$pin"; then
       report "$resolved: ZIPFoundation does not resolve to $expected"
     fi
-    if ! printf '%s' "$pin" | grep -Fq "\"revision\" : \"$expected_revision\"" \
-       && ! printf '%s' "$pin" | grep -Fq "\"revision\": \"$expected_revision\""; then
+    if ! grep -Fq "\"revision\" : \"$expected_revision\"" <<< "$pin" \
+       && ! grep -Fq "\"revision\": \"$expected_revision\"" <<< "$pin"; then
       report "$resolved: ZIPFoundation revision does not match the reviewed $expected tag"
     fi
   fi
