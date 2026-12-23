@@ -72,6 +72,9 @@ jobs:
       - name: Verify Webby.app
         run: scripts/verify-artifact.sh dist/Webby.app
 
+      - name: Test audio entitlements
+        run: scripts/test-audio-entitlements.sh
+
       - name: Release mode fails closed without signing inputs
         run: scripts/test-build-app-release.sh
 

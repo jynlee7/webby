@@ -14,6 +14,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "WebbyCore"),
+        .target(name: "WebbyVoice", dependencies: ["WebbyCore"]),
         .target(name: "WebbyAgent", dependencies: ["WebbyCore"]),
         .target(
             name: "WebbySkinArchive",
@@ -22,12 +23,13 @@ let package = Package(
                 .product(name: "ZIPFoundation", package: "ZIPFoundation"),
             ]
         ),
-        .executableTarget(name: "Webby", dependencies: ["WebbyCore", "WebbySkinArchive", "WebbyAgent"]),
+        .executableTarget(name: "Webby", dependencies: ["WebbyCore", "WebbyVoice", "WebbySkinArchive", "WebbyAgent"]),
         .executableTarget(name: "WebbyBridge", dependencies: ["WebbyCore"]),
         .testTarget(name: "WebbyCoreTests", dependencies: ["WebbyCore"]),
+        .testTarget(name: "WebbyVoiceTests", dependencies: ["WebbyVoice", "WebbyCore"]),
         .testTarget(name: "WebbyAgentTests", dependencies: ["WebbyAgent", "WebbyCore"]),
         .testTarget(name: "WebbySkinArchiveTests", dependencies: ["WebbyCore", "WebbySkinArchive"]),
-        .testTarget(name: "WebbyTests", dependencies: ["Webby", "WebbyCore", "WebbyAgent"]),
+        .testTarget(name: "WebbyTests", dependencies: ["Webby", "WebbyCore", "WebbyVoice", "WebbyAgent"]),
     ],
     swiftLanguageModes: [.v6]
 )

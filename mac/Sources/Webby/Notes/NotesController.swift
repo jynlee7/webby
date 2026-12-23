@@ -66,6 +66,10 @@ final class NotesController {
     private var started = false
 
     private(set) var windows: [UUID: NoteWindowController] = [:]
+    private var dictation: (any DictationControlling)?
+    private var dictationTargetID: UUID?
+    private weak var dictationTargetModel: NoteModel?
+    private var dictationStartTask: Task<Void, Never>?
     private var toasts: [UUID: UndoToast] = [:]
     private let banner = StatusBanner()
     private var onboardingShown = false
@@ -87,7 +91,8 @@ final class NotesController {
         permission: AccessibilityPermission,
         skins: any NoteThemeSource,
         assets: SkinAssetCache,
-        now: @escaping @MainActor () -> Date = { Date() }
+        now: @escaping @MainActor () -> Date = { Date() },
+        dictation: (any DictationControlling)? = nil
     ) {
         self.store = store
         self.monitor = monitor
@@ -96,6 +101,9 @@ final class NotesController {
         self.assets = assets
         self.now = now
         latestSave = LatestSave(store.saveRequest())
+        if let dictation {
+            attachDictation(dictation)
+        }
     }
 
     /// One look for every note and no skin artwork, for callers without a skin library.
@@ -104,7 +112,8 @@ final class NotesController {
         monitor: ContextMonitor,
         permission: AccessibilityPermission,
         themes: NoteThemes,
-        now: @escaping @MainActor () -> Date = { Date() }
+        now: @escaping @MainActor () -> Date = { Date() },
+        dictation: (any DictationControlling)? = nil
     ) {
         self.init(
             store: store,
@@ -112,8 +121,152 @@ final class NotesController {
             permission: permission,
             skins: FixedNoteThemes(themes),
             assets: SkinAssetCache(folder: { _ in nil }),
-            now: now
+            now: now,
+            dictation: dictation
         )
+    }
+
+    // MARK: Dictation
+
+    /// Attaches the app-wide dictation controller and routes its results to the
+    /// active note. Safe to call once at launch or after construction in tests.
+    func attachDictation(_ controller: any DictationControlling) {
+        dictation = controller
+        controller.onText = { [weak self] text in self?.receiveDictationText(text) }
+        controller.onError = { [weak self] message in self?.receiveDictationError(message) }
+        controller.onStateChange = { [weak self] state in self?.receiveDictationState(state) }
+        for (id, window) in windows {
+            let exists = store.note(id: id).map { $0.trashedAt == nil } ?? false
+            let available = isWritable && !isImporting && window.model.isEditable && exists
+            if window.model.dictationAvailable != available {
+                window.model.dictationAvailable = available
+            }
+        }
+    }
+
+    /// Receives a final dictation segment from the shared controller. The target
+    /// note is revalidated before insertion so late results cannot resurrect a
+    /// closed, trashed or read-only note.
+    func receiveDictationText(_ text: String) {
+        guard !text.isEmpty,
+              !isImporting,
+              isWritable,
+              let id = dictationTargetID,
+              let model = dictationTargetModel,
+              let note = store.note(id: id), note.trashedAt == nil,
+              let window = windows[id], window.model === model,
+              model.isEditable
+        else { return }
+        model.insertDictation(text)
+    }
+
+    func receiveDictationError(_ message: String) {
+        guard let model = dictationTargetModel else { return }
+        model.dictationStatusMessage = message
+    }
+
+    func receiveDictationState(_ state: DictationController.State) {
+        guard let id = dictationTargetID, let model = dictationTargetModel else { return }
+        switch state {
+        case .requestingPermission, .preparing:
+            break
+        case .recording:
+            model.dictationState = .recording
+            model.dictationStatusMessage = nil
+        case .stopping:
+            model.dictationState = .stopping
+            model.dictationStatusMessage = nil
+        case .unavailable(let error):
+            let message = String(describing: error)
+            model.dictationState = .unavailable(message)
+            model.dictationStatusMessage = message
+        case .failed(let message):
+            model.dictationState = .failed(message)
+            model.dictationStatusMessage = message
+        case .idle:
+            model.dictationState = .idle
+            model.dictationStatusMessage = nil
+            clearDictationTarget(if: id)
+        }
+    }
+
+    /// Cancels any active dictation synchronously for quit. The controller's
+    /// cancel stops capture hardware before returning.
+    func cancelDictationForTermination() {
+        cancelAllDictation()
+    }
+
+    private func startDictation(for id: UUID) {
+        guard !isImporting,
+              isWritable,
+              let dictation,
+              let window = windows[id],
+              let note = store.note(id: id), note.trashedAt == nil,
+              window.model.isEditable
+        else { return }
+        if let current = dictationTargetID, current != id {
+            cancelDictation(for: current)
+        }
+        dictationStartTask?.cancel()
+        dictationTargetID = id
+        dictationTargetModel = window.model
+        window.model.dictationStatusMessage = nil
+        let task = Task { @MainActor [weak self] in
+            guard !Task.isCancelled, let self else { return }
+            guard self.dictationTargetID == id, let dictation = self.dictation else { return }
+            await dictation.start()
+        }
+        dictationStartTask = task
+    }
+
+    private func stopDictation(for id: UUID) {
+        guard dictationTargetID == id, let dictation else { return }
+        Task { @MainActor [weak self] in
+            await dictation.stop()
+            guard let self else { return }
+            guard self.dictationTargetID == id else { return }
+            if let model = self.dictationTargetModel {
+                model.dictationState = .idle
+                model.dictationStatusMessage = nil
+            }
+            self.clearDictationTarget(if: id)
+        }
+    }
+
+    private func cancelDictation(for id: UUID) {
+        guard dictationTargetID == id else { return }
+        let model = dictationTargetModel
+        dictation?.cancel()
+        if dictationTargetID == id {
+            clearDictationTarget(if: id)
+        }
+        model?.dictationState = .idle
+        model?.dictationStatusMessage = nil
+    }
+
+    private func cancelAllDictation() {
+        dictationStartTask?.cancel()
+        dictationStartTask = nil
+        let model = dictationTargetModel
+        dictation?.cancel()
+        model?.dictationState = .idle
+        model?.dictationStatusMessage = nil
+        dictationTargetID = nil
+        dictationTargetModel = nil
+    }
+
+    private func clearDictationTarget(if id: UUID? = nil) {
+        if let id, dictationTargetID != id { return }
+        dictationTargetID = nil
+        dictationTargetModel = nil
+        dictationStartTask?.cancel()
+        dictationStartTask = nil
+    }
+
+    private func typeInstead(for id: UUID) {
+        guard let model = windows[id]?.model else { return }
+        model.dictationStatusMessage = nil
+        model.focusRequest += 1
     }
 
     /// Re-reads every open note's look after a skin, accessibility or workspace change.
@@ -341,6 +494,7 @@ final class NotesController {
 
     func setHidden(id: UUID, hidden: Bool) {
         guard libraryNoteForMutation(id: id) != nil else { return }
+        if hidden { cancelDictation(for: id) }
         let draftsChanged = commitDrafts()
         let changed = store.updateLayout(id: id, change: .hidden(hidden))
         finishLibraryMutation(changed: changed, draftsChanged: draftsChanged, relayout: true)
@@ -357,6 +511,7 @@ final class NotesController {
     /// The overlay menu keeps its existing 10-second Undo path.
     func trashLibraryNote(id: UUID) {
         guard let note = libraryNoteForMutation(id: id), note.trashedAt == nil else { return }
+        cancelDictation(for: id)
         let draftsChanged = commitDrafts()
         let changed = store.trash(id: id, now: now())
         finishLibraryMutation(changed: changed, draftsChanged: draftsChanged, relayout: true)
@@ -477,6 +632,10 @@ final class NotesController {
             )
         }
 
+        // Dictation is blocked while the import owns the store, and any active
+        // session is cancelled synchronously before the first suspension point.
+        cancelAllDictation()
+
         // The Library keeps its own editor draft; commit it before the freeze, since
         // Library mutations are rejected once the import starts.
         commitLibraryDrafts?()
@@ -488,6 +647,7 @@ final class NotesController {
         defer {
             if isImporting {
                 isImporting = false
+                cancelAllDictation()
                 layout()
                 replayDeferredTabWork()
             }
@@ -497,7 +657,10 @@ final class NotesController {
             // Overlay drafts are committed in the same step as the quit path, then the
             // editors are frozen: layout() cannot refresh them while importing.
             _ = commitDrafts(force: true)
-            for controller in windows.values { controller.model.isEditable = false }
+            for controller in windows.values {
+                controller.model.isEditable = false
+                controller.model.dictationAvailable = false
+            }
 
             let barrier = store.saveRequest()
             _ = try await barrier.flush()
@@ -578,6 +741,7 @@ final class NotesController {
         layout()
 
         guard let controller = windows[note.id] else { return }
+        controller.model.dictationAvailable = isWritable && dictation != nil
         controller.focus()
         if !permission.isTrusted, !onboardingShown {
             onboardingShown = true
@@ -617,6 +781,7 @@ final class NotesController {
 
     private func hideHere(_ id: UUID) {
         guard !isImporting else { return }
+        cancelDictation(for: id)
         commitDrafts()
         guard store.updateLayout(id: id, change: .hidden(true)) else { return }
         didMutate()
@@ -625,6 +790,7 @@ final class NotesController {
 
     private func trash(_ id: UUID) {
         guard !isImporting else { return }
+        cancelDictation(for: id)
         commitDrafts()
         let frame = windows[id]?.visualFrame
         guard store.trash(id: id) else { return }
@@ -706,6 +872,7 @@ final class NotesController {
         let planned = Set(plans.map(\.noteID))
         let leaving = windows.keys.filter { !planned.contains($0) }
         if !leaving.isEmpty {
+            for id in leaving { cancelDictation(for: id) }
             if commitDrafts() { autosave.schedule() }
             for id in leaving {
                 windows.removeValue(forKey: id)?.close()
@@ -719,6 +886,7 @@ final class NotesController {
             applyAppearance(of: note, to: controller)
             controller.model.collapsed = plan.collapsed
             controller.model.isEditable = isWritable && !isImporting
+            controller.model.dictationAvailable = isWritable && !isImporting && dictation != nil
             let selected = NoteScope.index(of: note, in: scopes)
             if controller.model.scopes != scopes { controller.model.scopes = scopes }
             if controller.model.selectedScope != selected { controller.model.selectedScope = selected }
@@ -756,6 +924,11 @@ final class NotesController {
         model.onScope = { [weak self] choice in self?.changeScope(id, to: choice) }
         model.onKeepRestored = { [weak self] in self?.keepRestoredTab(id) }
         model.onMoveToClosedTabs = { [weak self] in self?.moveToClosedTabs(id) }
+        model.dictationAvailable = isWritable && !isImporting && dictation != nil && model.isEditable
+        model.startDictation = { [weak self] in self?.startDictation(for: id) }
+        model.stopDictation = { [weak self] in self?.stopDictation(for: id) }
+        model.cancelDictation = { [weak self] in self?.cancelDictation(for: id) }
+        model.typeInstead = { [weak self] in self?.typeInstead(for: id) }
 
         let controller = NoteWindowController(model: model, assets: assets)
         controller.onUserLayout = { [weak self] in self?.userLaidOut(id) }
@@ -903,6 +1076,7 @@ final class NotesController {
     func terminationReply() -> NSApplication.TerminateReply {
         autosave.cancel()
         retryTask?.cancel()
+        cancelAllDictation()
         commitDrafts()
         _ = currentSaveRequest()
         guard quit.plan().shouldWait else { return .terminateNow }

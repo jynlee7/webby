@@ -2,6 +2,7 @@ import AppKit
 import OSLog
 import WebbyAgent
 import WebbyCore
+import WebbyVoice
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -24,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var chromeSettings: ChromeSettingsModel!
     private var skins: SkinStore!
     private var skinImporter: SkinImporter!
+    private var dictationController: DictationController?
     private var pendingSkinURLs: [URL] = []
     private var accessibilityObserver: NSObjectProtocol?
     private let logger = Logger(subsystem: Webby.bundleID, category: "app")
@@ -48,6 +50,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let assets = SkinAssetCache(folder: skins.assetFolderProvider)
         skins.assetCache = assets
         notes = NotesController(store: noteStore, monitor: monitor, permission: permission, skins: skins, assets: assets)
+        if let ingress = try? AudioIngress() {
+            let capture = AudioEngineHost(ingress: ingress)
+            let speech = LocalSpeech()
+            let recognizer = LocalSpeechRecognizerAdapter(speech: speech)
+            let dictation = DictationController(
+                capture: capture,
+                recognizer: recognizer,
+                ingress: ingress,
+                onText: { [weak self] text in self?.notes.receiveDictationText(text) },
+                onError: { [weak self] message in self?.notes.receiveDictationError(message) },
+                onStateChange: { [weak self] state in self?.notes.receiveDictationState(state) }
+            )
+            dictationController = dictation
+            notes.attachDictation(dictation)
+        } else {
+            logger.error("Could not allocate the audio ingress; dictation is unavailable")
+        }
         skinImporter = SkinImporter(store: skins)
         skins.onThemesChanged = { [weak self] in
             guard let self else { return }
@@ -178,6 +197,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         skinImporter?.discardAll()
         skins.stop()
+        notes?.cancelDictationForTermination()
+        dictationController?.cancel()
         chromeBridge.stop()
         monitor.stop()
     }

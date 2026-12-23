@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build Webby.app into dist/ and sign it with the hardened runtime and the empty
-# mac/Resources/Webby.entitlements.
+# Build Webby.app into dist/ and sign it with the hardened runtime. The app carries
+# mac/Resources/Webby.entitlements; the nested bridge is signed without entitlements.
 #
 #   build-app.sh             Development: signs with $WEBBY_SIGN_IDENTITY when set, ad hoc
 #                            otherwise (as in CI), and stages WebbyDevelopmentBuild=true so
@@ -113,15 +113,16 @@ fi
 bundle_id="$(plutil -extract CFBundleIdentifier raw -o - "$plist")"
 
 # Nothing changes the bundle after this. The bridge is signed before the app that contains
-# it, and never with --deep. An ad-hoc signature changes with every build, so macOS drops
-# privacy grants such as Accessibility after each rebuild; a stable identity (an Apple
-# Development or self-signed certificate) keeps them (plan.md §6.6).
-sign_flags=(--force --options runtime --entitlements "$root/mac/Resources/Webby.entitlements" --sign "$identity")
+# it, and never with --deep. Only the app carries Webby.entitlements (audio input); the
+# bridge must not inherit that entitlement. An ad-hoc signature changes with every build,
+# so macOS drops privacy grants such as Accessibility after each rebuild; a stable
+# identity (an Apple Development or self-signed certificate) keeps them (plan.md §6.6).
+sign_flags=(--force --options runtime --sign "$identity")
 if [[ "$release" -eq 1 ]]; then
   sign_flags+=(--timestamp)
 fi
 codesign "${sign_flags[@]}" "$app/Contents/MacOS/webby-bridge"
-codesign "${sign_flags[@]}" "$app"
+codesign "${sign_flags[@]}" --entitlements "$root/mac/Resources/Webby.entitlements" "$app"
 
 if [[ "$release" -eq 1 ]]; then
   "$root/scripts/verify-artifact.sh" "$app" --release --team-id "$team_id" --archs "$archs"

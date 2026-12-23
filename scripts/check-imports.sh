@@ -28,7 +28,11 @@ allowed_for() {
       # Observation: @Observable models such as LibraryModel (its plugin ships with the CLT).
       # WebKit: the locked-down Compiled view, app-only and never used by WebbyCore.
       # WebbyAgent: the agent panel (#25). Security: the Anthropic key in the Keychain.
-      printf '%s\n' "AppKit SwiftUI Foundation CoreGraphics CoreServices OSLog Carbon Observation UniformTypeIdentifiers WebbyCore WebbySkinArchive WebKit WebbyAgent Security"
+      printf '%s\n' "AppKit AVFAudio SwiftUI Foundation CoreGraphics CoreServices OSLog Carbon Observation UniformTypeIdentifiers WebbyCore WebbyVoice WebbySkinArchive WebKit WebbyAgent Security"
+      ;;
+    WebbyVoice)
+      # Voice capture and transcription depend only on Core (plan.md Step 12).
+      printf '%s\n' "Foundation WebbyCore AVFoundation AVFAudio Speech os"
       ;;
     WebbyBridge)
       printf '%s\n' "Foundation WebbyCore"
@@ -45,6 +49,9 @@ allowed_for() {
       # Darwin/Glibc are platform shims used behind #if canImport.
       printf '%s\n' "Testing Foundation CoreGraphics WebbyCore Darwin Glibc"
       ;;
+    WebbyVoiceTests)
+      printf '%s\n' "Testing Foundation WebbyCore WebbyVoice AVFoundation AVFAudio Speech"
+      ;;
     WebbySkinArchiveTests)
       printf '%s\n' "Testing Foundation CryptoKit WebbyCore WebbySkinArchive ZIPFoundation"
       ;;
@@ -53,7 +60,7 @@ allowed_for() {
       ;;
     WebbyTests)
       # WebKit is allowed only for direct compiled-view configuration and security tests.
-      printf '%s\n' "Testing Foundation AppKit SwiftUI Webby WebbyCore WebKit WebbyAgent"
+      printf '%s\n' "Testing Foundation AppKit SwiftUI Webby WebbyCore WebbyVoice WebKit WebbyAgent"
       ;;
     *)
       return 1
