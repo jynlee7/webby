@@ -13,6 +13,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let notes: NotesController
     private let openLibrary: @MainActor () -> Void
     private let openSettings: @MainActor () -> Void
+    private let openAgent: @MainActor () -> Void
     private let importSkin: @MainActor () -> Void
     private let revealSkinsFolder: @MainActor () -> Void
     private let showMoveToApplications: @MainActor () -> Void
@@ -21,6 +22,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         notes: NotesController,
         openLibrary: @escaping @MainActor () -> Void,
         openSettings: @escaping @MainActor () -> Void,
+        openAgent: @escaping @MainActor () -> Void = {},
         importSkin: @escaping @MainActor () -> Void,
         revealSkinsFolder: @escaping @MainActor () -> Void,
         showMoveToApplications: @escaping @MainActor () -> Void
@@ -28,6 +30,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         self.notes = notes
         self.openLibrary = openLibrary
         self.openSettings = openSettings
+        self.openAgent = openAgent
         self.importSkin = importSkin
         self.revealSkinsFolder = revealSkinsFolder
         self.showMoveToApplications = showMoveToApplications
@@ -71,6 +74,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             newNote.keyEquivalentModifierMask = Self.modifierMask(newNoteShortcut.modifiers)
         }
         menu.addItem(newNote)
+        menu.addItem(ActionMenuItem("Ask About Notes…", run: openAgent))
 
         if let appName = notes.appName {
             addNotes(of: appName)
