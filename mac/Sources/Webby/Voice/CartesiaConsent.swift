@@ -28,7 +28,7 @@ enum CartesiaConsent {
     /// and tests share one source.
     static let optOutURL = URL(string: "https://cartesia.ai/opt-out")!
 
-    static func isAccepted(in settings: Settings) -> Bool {
+    static func isAccepted(in settings: WebbyCore.Settings) -> Bool {
         settings.cartesiaConsentVersion == currentVersion
     }
 }
