@@ -129,47 +129,40 @@ private final class FakeSleeper: @unchecked Sendable {
     private var recordedDurations: [Duration] = []
 
     var pendingCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return continuations.count
+        lock.withLock { continuations.count }
     }
 
     var durations: [Duration] {
-        lock.lock()
-        defer { lock.unlock() }
-        return recordedDurations
+        lock.withLock { recordedDurations }
     }
 
     func sleep(_ duration: Duration) async {
         let id = UUID()
-        lock.lock()
-        recordedDurations.append(duration)
-        lock.unlock()
+        lock.withLock { recordedDurations.append(duration) }
 
         await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                lock.lock()
-                if Task.isCancelled {
-                    lock.unlock()
-                    continuation.resume()
-                    return
+                let cancelled = lock.withLock { () -> Bool in
+                    if Task.isCancelled { return true }
+                    continuations[id] = continuation
+                    return false
                 }
-                continuations[id] = continuation
-                lock.unlock()
+                if cancelled {
+                    continuation.resume()
+                }
             }
         } onCancel: { [self] in
-            lock.lock()
-            let continuation = continuations.removeValue(forKey: id)
-            lock.unlock()
+            let continuation = lock.withLock { continuations.removeValue(forKey: id) }
             continuation?.resume()
         }
     }
 
     func resumeAll() {
-        lock.lock()
-        let pending = Array(continuations.values)
-        continuations.removeAll()
-        lock.unlock()
+        let pending = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            let values = Array(continuations.values)
+            continuations.removeAll()
+            return values
+        }
         for continuation in pending {
             continuation.resume()
         }
