@@ -211,6 +211,7 @@ private final class AsyncRequestGate: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<SpeechAuthorization, Never>?
     private var waiting = false
+    private var resolved: SpeechAuthorization?
 
     var isWaiting: Bool {
         lock.withLock { waiting }
@@ -218,15 +219,21 @@ private final class AsyncRequestGate: @unchecked Sendable {
 
     func request() async -> SpeechAuthorization {
         await withCheckedContinuation { continuation in
-            lock.withLock {
+            let alreadyResolved = lock.withLock { () -> SpeechAuthorization? in
+                if let resolved { return resolved }
                 self.continuation = continuation
                 waiting = true
+                return nil
+            }
+            if let alreadyResolved {
+                continuation.resume(returning: alreadyResolved)
             }
         }
     }
 
     func resume(_ authorization: SpeechAuthorization) {
         let continuation = lock.withLock { () -> CheckedContinuation<SpeechAuthorization, Never>? in
+            resolved = authorization
             waiting = false
             let continuation = self.continuation
             self.continuation = nil
