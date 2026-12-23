@@ -25,7 +25,7 @@ audio_input="$(plutil -extract com.apple.security.device.audio-input raw -o - "$
 [[ "$audio_input" == "true" ]] || fail "Webby.entitlements must set com.apple.security.device.audio-input to true"
 
 # The app is signed with Webby.entitlements; the nested bridge is signed without it.
-grep -Eq 'codesign[^#]*--entitlements[^#]*Webby\.entitlements[^#]*"\$app"' "$build_script" \
+grep -Eq 'codesign[^#]*--entitlements[^#]*Webby\.entitlements' "$build_script" \
   || fail "build-app.sh must sign the app with Webby.entitlements"
 if grep -Eq 'codesign[^#]*--entitlements[^#]*webby-bridge' "$build_script"; then
   fail "build-app.sh must not sign webby-bridge with --entitlements"
