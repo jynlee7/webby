@@ -64,4 +64,13 @@ import WebbyCore
         #expect(tags["public.filename-extension"] as? [String] == ["webbyskin"])
         #expect(tags["public.mime-type"] as? [String] == ["application/x-webbyskin"])
     }
+
+    @Test func declaresMicrophoneAndSpeechRecognitionUsageDescriptions() throws {
+        let dictionary = try infoPlist()
+        let microphone = try #require(dictionary["NSMicrophoneUsageDescription"] as? String)
+        let speech = try #require(dictionary["NSSpeechRecognitionUsageDescription"] as? String)
+
+        #expect(!microphone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        #expect(!speech.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
 }

@@ -66,6 +66,14 @@ for target in "$bridge" "$app"; do
   fi
 done
 
+app_entitlements="$(codesign -d --entitlements - --xml "$app" 2> /dev/null || true)"
+grep -Eq '<key>com\.apple\.security\.device\.audio-input</key>' <<< "$app_entitlements" \
+  || fail "$app lacks com.apple.security.device.audio-input"
+bridge_entitlements="$(codesign -d --entitlements - --xml "$bridge" 2> /dev/null || true)"
+if grep -Eq 'com\.apple\.security\.device\.audio-input' <<< "$bridge_entitlements"; then
+  fail "$bridge carries com.apple.security.device.audio-input"
+fi
+
 for executable in "$main" "$bridge"; do
   present=" $(lipo -archs "$executable" 2> /dev/null || true) "
   for arch in $archs; do

@@ -75,5 +75,9 @@
 			</array>
 		</dict>
 	</array>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Webby uses the microphone so you can dictate text into your notes.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Webby uses speech recognition to turn dictated speech into text in your notes.</string>
 </dict>
 </plist>
