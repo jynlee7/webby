@@ -1,6 +1,7 @@
 import AppKit
 import OSLog
 import WebbyCore
+import WebbyVoice
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
