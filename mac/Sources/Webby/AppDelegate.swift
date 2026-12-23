@@ -1,5 +1,6 @@
 import AppKit
 import OSLog
+import WebbyAgent
 import WebbyCore
 import WebbyVoice
 
@@ -14,6 +15,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsStore: SettingsStore!
     private var settingsWindow: SettingsWindowController?
     private var libraryWindow: LibraryWindowController?
+    private var agentPanel: AgentPanelController?
+    private var agent: AgentController!
     private let linkRouter = NoteLinkRouter()
     private var isShowingMissingNoteAlert = false
     private var permission: AccessibilityPermission!
@@ -65,7 +68,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             logger.error("Could not allocate the audio ingress; dictation is unavailable")
         }
         skinImporter = SkinImporter(store: skins)
-        skins.onThemesChanged = { [weak self] in self?.notes.refreshThemes() }
+        skins.onThemesChanged = { [weak self] in
+            guard let self else { return }
+            self.notes.refreshThemes()
+            self.agentPanel?.updateThemes(self.skins.themes())
+        }
         skins.onNotesMutated = { [weak self] in self?.notes.workspacesMutated() }
         browser.queryRules = { [weak self] in
             guard let self else { return QueryRules.builtIns }
@@ -112,12 +119,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             notes: notes,
             openLibrary: { [weak self] in self?.showLibrary() },
             openSettings: { [weak self] in self?.showSettings() },
+            openAgent: { [weak self] in self?.showAgent() },
             importSkin: { [weak self] in self?.skinImporter.chooseFiles() },
             revealSkinsFolder: { [weak self] in self?.revealSkinsFolder() },
             showMoveToApplications: { [weak self] in self?.showMoveToApplications() }
         )
         hotkeys.onStatusChange = { [weak self] in self?.hotkeyStatusChanged() }
         hotkeys.registerNewNote(shortcut)
+        hotkeys.agent = { [weak self] in self?.showAgent(toggling: true) }
+        hotkeys.registerAgent(SettingsWindowController.agentShortcut(from: settingsStore.settings))
         notes.onStatusChange = { [weak self] in self?.statusMenu.refreshIcon() }
 
         notes.tabs.chromeSession = { BrowserMonitor.runningChromeSession() }
@@ -137,7 +147,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { self.showMoveToApplications() }
         }
 
+        agent = makeAgent()
         notes.start()
+        agent.purgeExpiredConversations(retentionDays: settingsStore.settings.conversationRetentionDays)
 
         // Files opened while launching arrive before this point.
         if !pendingSkinURLs.isEmpty {
@@ -211,7 +223,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 currentContext: { [weak self] in self?.monitor.attachContext },
                 enabledQueryRules: settingsStore.settings.enabledQueryRules
             )
+            libraryWindow?.model.conversationImpact = { [weak self] ids in
+                await self?.agent?.conversations(referencing: ids) ?? []
+            }
+            libraryWindow?.model.deleteConversations = { [weak self] ids in
+                self?.agent?.deleteConversations(ids)
+            }
         }
+    }
+
+    /// The agent's view model exists from launch, before notes start, so the 30-day
+    /// Trash purge already redacts stored conversations. The key comes from the
+    /// Keychain through #24's credential seam; without one the panel sends nothing.
+    private func makeAgent() -> AgentController {
+        let directory = SettingsStore.defaultFileURL.deletingLastPathComponent()
+            .appendingPathComponent(ConversationStore.directoryName, isDirectory: true)
+        let controller = AgentController(
+            notes: notes,
+            dependencies: AgentController.Dependencies(
+                credentials: KeychainCredentialStore(),
+                currentContext: { [weak self] in self?.monitor.context },
+                model: { [weak self] in AgentModelSetting.resolve(self?.settingsStore.settings.agentModel ?? "") },
+                queryRules: { [weak self] in self?.settingsStore.settings.enabledQueryRules ?? QueryRules.builtIns },
+                conversations: ConversationStore(directory: directory)
+            )
+        )
+        controller.openNote = { [weak self] id in
+            guard let self else { return }
+            self.ensureLibraryWindow()
+            self.libraryWindow?.showNote(id)
+        }
+        controller.openSettings = { [weak self] in self?.showSettings() }
+        notes.onNotesPurged = { [weak controller] ids in controller?.notesPurged(ids) }
+        return controller
+    }
+
+    private func showAgent(toggling: Bool = false) {
+        if agentPanel == nil {
+            agentPanel = AgentPanelController(controller: agent, themes: skins.themes())
+        }
+        if toggling { agentPanel?.toggle() } else { agentPanel?.show() }
     }
 
     private func showMissingNoteLinkAlert() {
