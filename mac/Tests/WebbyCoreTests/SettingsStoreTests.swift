@@ -28,6 +28,8 @@ private let currentFieldNames: Set<String> = [
     "conversationRetentionDays",
     "screenCaptureDefault",
     "dismissedCorruptFiles",
+    "cartesiaKeytermsEnabled",
+    "cartesiaConsentVersion",
 ]
 
 @Suite("SettingsStore")
@@ -66,7 +68,9 @@ struct SettingsStoreTests {
             notesBudgetTokens: 1234,
             conversationRetentionDays: 7,
             screenCaptureDefault: true,
-            dismissedCorruptFiles: ["notes.corrupt-1.json", "notes.corrupt-2.json"]
+            dismissedCorruptFiles: ["notes.corrupt-1.json", "notes.corrupt-2.json"],
+            cartesiaKeytermsEnabled: true,
+            cartesiaConsentVersion: 2
         )
 
         let store = SettingsStore(fileURL: fileURL)
@@ -80,10 +84,12 @@ struct SettingsStoreTests {
         let data = try Data(contentsOf: fileURL)
         let root = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         #expect(Set(root.keys) == ["version", "settings"])
-        #expect(root["version"] as? Int == 2)
+        #expect(root["version"] as? Int == 3)
         let settingsObject = try #require(root["settings"] as? [String: Any])
         #expect(Set(settingsObject.keys) == currentFieldNames)
         #expect(settingsObject["globalSkinID"] as? String == "皮肤-さくら")
+        #expect(settingsObject["cartesiaKeytermsEnabled"] as? Bool == true)
+        #expect(settingsObject["cartesiaConsentVersion"] as? Int == 2)
         #expect((settingsObject["queryRules"] as? [[String: Any]])?.count == 2)
     }
 
@@ -94,7 +100,7 @@ struct SettingsStoreTests {
 
         let original = Data("""
         {
-          "version" : 3,
+          "version" : 4,
           "settings" : {
             "globalSkinID" : "future"
           }
@@ -104,21 +110,21 @@ struct SettingsStoreTests {
 
         let store = SettingsStore(fileURL: fileURL)
         #expect(store.settings == Settings.default)
-        #expect(store.mode == .readOnly(.newerVersion(found: 3, supported: 2)))
-        #expect(store.outcome == .newer(version: 3))
+        #expect(store.mode == .readOnly(.newerVersion(found: 4, supported: 3)))
+        #expect(store.outcome == .newer(version: 4))
 
         do {
             try store.save()
             Issue.record("save should throw on a newer version")
         } catch let error as SettingsError {
-            #expect(error == .readOnly(.newerVersion(found: 3, supported: 2)))
+            #expect(error == .readOnly(.newerVersion(found: 4, supported: 3)))
         }
 
         do {
             try store.replace(Settings(globalSkinID: "replacement"))
             Issue.record("replace should throw on a newer version")
         } catch let error as SettingsError {
-            #expect(error == .readOnly(.newerVersion(found: 3, supported: 2)))
+            #expect(error == .readOnly(.newerVersion(found: 4, supported: 3)))
         }
         #expect(store.settings == Settings.default)
 
@@ -246,6 +252,8 @@ struct SettingsStoreTests {
         #expect(store.settings.queryRules == [QueryRule(host: "example.com", key: "q")])
         #expect(store.settings.globalSkinID == "kept")
         #expect(store.settings.notesBudgetTokens == 9)
+        #expect(!store.settings.cartesiaKeytermsEnabled)
+        #expect(store.settings.cartesiaConsentVersion == nil)
 
         var updated = store.settings
         updated.removedBuiltInQueryRules = [QueryRule(host: "youtube.com", key: "v")]
@@ -253,7 +261,78 @@ struct SettingsStoreTests {
         let reloaded = SettingsStore(fileURL: fileURL)
         #expect(reloaded.settings == updated)
         let root = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
-        #expect(root["version"] as? Int == 2)
+        #expect(root["version"] as? Int == 3)
+    }
+
+    @Test func version2FileLoadsWithAllFieldsAndDefaultsThenUpgradesOnSave() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent("settings.json")
+        try Data("""
+        {
+          "version" : 2,
+          "settings" : {
+            "globalSkinID" : "kept-v2",
+            "skinSoundsEnabled" : true,
+            "voiceEarconsEnabled" : false,
+            "queryRules" : [ { "host" : "example.com", "key" : "q" } ],
+            "removedBuiltInQueryRules" : [ { "host" : "youtube.com", "key" : "v" } ],
+            "newNoteHotkey" : "cmd+shift+n",
+            "agentHotkey" : "cmd+shift+a",
+            "agentModel" : "m",
+            "notesBudgetTokens" : 9,
+            "conversationRetentionDays" : 3,
+            "screenCaptureDefault" : true,
+            "dismissedCorruptFiles" : [ "x.json" ]
+          }
+        }
+        """.utf8).write(to: fileURL)
+
+        let store = SettingsStore(fileURL: fileURL)
+        #expect(store.outcome == .loaded)
+        #expect(store.mode == .writable)
+        #expect(store.settings == Settings(
+            globalSkinID: "kept-v2",
+            skinSoundsEnabled: true,
+            voiceEarconsEnabled: false,
+            queryRules: [QueryRule(host: "example.com", key: "q")],
+            removedBuiltInQueryRules: [QueryRule(host: "youtube.com", key: "v")],
+            newNoteHotkey: "cmd+shift+n",
+            agentHotkey: "cmd+shift+a",
+            agentModel: "m",
+            notesBudgetTokens: 9,
+            conversationRetentionDays: 3,
+            screenCaptureDefault: true,
+            dismissedCorruptFiles: ["x.json"]
+        ))
+        #expect(!store.settings.cartesiaKeytermsEnabled)
+        #expect(store.settings.cartesiaConsentVersion == nil)
+
+        try store.save()
+        let root = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
+        #expect(root["version"] as? Int == 3)
+        let reloaded = SettingsStore(fileURL: fileURL)
+        #expect(reloaded.settings == store.settings)
+    }
+
+    @Test func cartesiaFieldsDefaultAndRoundTrip() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent("settings.json")
+
+        #expect(!Settings.default.cartesiaKeytermsEnabled)
+        #expect(Settings.default.cartesiaConsentVersion == nil)
+
+        var settings = Settings.default
+        settings.cartesiaKeytermsEnabled = true
+        settings.cartesiaConsentVersion = 2
+        let store = SettingsStore(fileURL: fileURL)
+        try store.replace(settings)
+
+        let reloaded = SettingsStore(fileURL: fileURL)
+        #expect(reloaded.settings.cartesiaKeytermsEnabled)
+        #expect(reloaded.settings.cartesiaConsentVersion == 2)
+        #expect(reloaded.settings == settings)
     }
 
     @Test func enabledQueryRulesAreBuiltInsNotRemovedPlusUserRulesWithoutDuplicates() {

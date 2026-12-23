@@ -1,6 +1,6 @@
 import Foundation
 
-/// User preferences stored in `settings.json` v2.
+/// User preferences stored in `settings.json` v3.
 ///
 /// It holds no secrets and no `Date` values, so it is not subject to the notes
 /// file's date precision rules. Any later change to the persisted shape, even an
@@ -22,6 +22,10 @@ public struct Settings: Codable, Sendable, Equatable {
     public var conversationRetentionDays: Int
     public var screenCaptureDefault: Bool
     public var dismissedCorruptFiles: [String]
+    /// Whether Cartesia context keyterms are applied to dictation. Off by default.
+    public var cartesiaKeytermsEnabled: Bool
+    /// The consent version the user accepted for Cartesia context. Absent until accepted.
+    public var cartesiaConsentVersion: Int?
 
     public init(
         globalSkinID: String? = nil,
@@ -35,7 +39,9 @@ public struct Settings: Codable, Sendable, Equatable {
         notesBudgetTokens: Int = 8000,
         conversationRetentionDays: Int = 30,
         screenCaptureDefault: Bool = false,
-        dismissedCorruptFiles: [String] = []
+        dismissedCorruptFiles: [String] = [],
+        cartesiaKeytermsEnabled: Bool = false,
+        cartesiaConsentVersion: Int? = nil
     ) {
         self.globalSkinID = globalSkinID
         self.skinSoundsEnabled = skinSoundsEnabled
@@ -49,6 +55,8 @@ public struct Settings: Codable, Sendable, Equatable {
         self.conversationRetentionDays = conversationRetentionDays
         self.screenCaptureDefault = screenCaptureDefault
         self.dismissedCorruptFiles = dismissedCorruptFiles
+        self.cartesiaKeytermsEnabled = cartesiaKeytermsEnabled
+        self.cartesiaConsentVersion = cartesiaConsentVersion
     }
 
     public static let `default` = Settings()
