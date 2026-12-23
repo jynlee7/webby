@@ -274,6 +274,20 @@ public final class AudioIngress: @unchecked Sendable {
         }
     }
 
+    /// Drops pending chunks, clears the latched failure, and resets the
+    /// contention latch so the same ingress can be reused for a new session.
+    ///
+    /// Preallocated slots and sample storage are kept. A closed ingress stays
+    /// closed with its `.closed` failure latched.
+    public func reset() {
+        lock.withLock { state in
+            state.head = 0
+            state.count = 0
+            state.failure = state.closed ? .closed : nil
+            contentionLock.withLock { $0 = false }
+        }
+    }
+
     /// Drops pending chunks while keeping the ingress open and any failure.
     public func removeAll() {
         lock.withLock { state in

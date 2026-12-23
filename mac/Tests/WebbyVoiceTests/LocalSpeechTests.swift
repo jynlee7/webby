@@ -99,6 +99,7 @@ private final class FakeRecognizer: SpeechRecognizerProviding, @unchecked Sendab
     var isAvailable: Bool
     private(set) var sessions: [FakeSpeechSession] = []
     private(set) var lastGeneration: Int?
+    var onMakeSession: (() -> Void)?
 
     init(
         supportsOnDeviceRecognition: Bool = true,
@@ -118,6 +119,7 @@ private final class FakeRecognizer: SpeechRecognizerProviding, @unchecked Sendab
         session.onFinalText = onFinalText
         session.onError = onError
         sessions.append(session)
+        onMakeSession?()
         return session
     }
 }
@@ -190,6 +192,57 @@ private func makeLocalSpeech(
         onSegment: onSegment,
         onError: onError
     )
+}
+
+private func makeLocalSpeech(
+    permission: SpeechPermission,
+    recognizer: FakeRecognizer
+) -> LocalSpeech {
+    LocalSpeech(
+        locale: Locale(identifier: "en-US"),
+        permission: permission,
+        recognizerFactory: { _ in recognizer },
+        finishTimeout: 5,
+        timeoutSleep: { _ in }
+    )
+}
+
+private final class AsyncRequestGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<SpeechAuthorization, Never>?
+    private var waiting = false
+
+    var isWaiting: Bool {
+        lock.withLock { waiting }
+    }
+
+    func request() async -> SpeechAuthorization {
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                self.continuation = continuation
+                waiting = true
+            }
+        }
+    }
+
+    func resume(_ authorization: SpeechAuthorization) {
+        let continuation = lock.withLock { () -> CheckedContinuation<SpeechAuthorization, Never>? in
+            waiting = false
+            let continuation = self.continuation
+            self.continuation = nil
+            return continuation
+        }
+        continuation?.resume(returning: authorization)
+    }
+}
+
+private func waitUntil(_ condition: @escaping @Sendable () -> Bool) async {
+    for _ in 0..<1_000 {
+        if condition() {
+            return
+        }
+        await Task.yield()
+    }
 }
 
 private func isSuccess(_ result: Result<Void, LocalSpeechError>) -> Bool {
@@ -533,4 +586,85 @@ private func isFailure(
         Issue.record("expected recognitionFailed, got \(String(describing: log.reportedErrors))")
         return
     }
+}
+
+@Test func cancelDuringPendingMicrophoneRequestInvalidatesStart() async throws {
+    let gate = AsyncRequestGate()
+    let recognizer = FakeRecognizer()
+    let permission = SpeechPermission(
+        microphoneStatus: { .notDetermined },
+        requestMicrophone: { await gate.request() },
+        speechStatus: { .authorized },
+        requestSpeech: { .authorized }
+    )
+    let speech = makeLocalSpeech(permission: permission, recognizer: recognizer)
+
+    let task = Task { await speech.start(generation: 1) }
+    await waitUntil { gate.isWaiting }
+    speech.cancel()
+    gate.resume(.authorized)
+
+    let result = await task.value
+    #expect(isFailure(result, .recognitionFailed("cancelled")))
+    #expect(recognizer.sessions.isEmpty)
+    let buffer = try makeBuffer()
+    #expect(speech.append(buffer) == false)
+    #expect(await speech.finish().isEmpty)
+
+    #expect(isSuccess(await speech.start(generation: 2)))
+    #expect(recognizer.sessions.count == 1)
+}
+
+@Test func cancelDuringPendingSpeechRequestInvalidatesStart() async throws {
+    let gate = AsyncRequestGate()
+    let recognizer = FakeRecognizer()
+    let permission = SpeechPermission(
+        microphoneStatus: { .authorized },
+        requestMicrophone: { .authorized },
+        speechStatus: { .notDetermined },
+        requestSpeech: { await gate.request() }
+    )
+    let speech = makeLocalSpeech(permission: permission, recognizer: recognizer)
+
+    let task = Task { await speech.start(generation: 1) }
+    await waitUntil { gate.isWaiting }
+    speech.cancel()
+    gate.resume(.authorized)
+
+    let result = await task.value
+    #expect(isFailure(result, .recognitionFailed("cancelled")))
+    #expect(recognizer.sessions.isEmpty)
+    let buffer = try makeBuffer()
+    #expect(speech.append(buffer) == false)
+    #expect(await speech.finish().isEmpty)
+
+    #expect(isSuccess(await speech.start(generation: 2)))
+    #expect(recognizer.sessions.count == 1)
+}
+
+@Test func cancelDuringSessionCreationCancelsCreatedSessionAndLeavesNoneActive() async throws {
+    let recognizer = FakeRecognizer()
+    let permission = SpeechPermission(
+        microphoneStatus: { .authorized },
+        requestMicrophone: { .authorized },
+        speechStatus: { .authorized },
+        requestSpeech: { .authorized }
+    )
+    let speech = makeLocalSpeech(permission: permission, recognizer: recognizer)
+    recognizer.onMakeSession = {
+        speech.cancel()
+    }
+
+    let result = await speech.start(generation: 1)
+    #expect(isFailure(result, .recognitionFailed("cancelled")))
+    #expect(recognizer.sessions.count == 1)
+    #expect(recognizer.sessions[0].cancelCount == 1)
+    let buffer = try makeBuffer()
+    #expect(speech.append(buffer) == false)
+    #expect(await speech.finish().isEmpty)
+
+    recognizer.onMakeSession = nil
+    #expect(isSuccess(await speech.start(generation: 2)))
+    #expect(recognizer.sessions.count == 2)
+    #expect(recognizer.sessions[1].cancelCount == 0)
 }

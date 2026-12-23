@@ -83,6 +83,9 @@ public final class LocalSpeech: @unchecked Sendable {
 
     private let lock = NSLock()
     private var active: ActiveSession?
+    /// Incremented on each start attempt and on cancel; a start is valid only
+    /// while this still equals the value it captured before its first await.
+    private var startSequence = 0
     private var _onSegment: ((SpeechSegment) -> Void)?
     private var _onError: ((LocalSpeechError) -> Void)?
 
@@ -166,18 +169,30 @@ public final class LocalSpeech: @unchecked Sendable {
     ///
     /// Microphone permission is checked before speech permission. Requests are
     /// only made when the corresponding status is `.notDetermined`. On-device
-    /// recognition is required; cloud fallback is never attempted.
+    /// recognition is required; cloud fallback is never attempted. If `cancel()`
+    /// runs while this start is awaiting permission, or before activation, the
+    /// start fails with `.recognitionFailed("cancelled")` and any session it
+    /// created is cancelled rather than left active.
     public func start(generation: Int) async -> Result<Void, LocalSpeechError> {
-        let alreadyActive = lock.withLock { active != nil }
-        if alreadyActive {
+        let requestToken: Int? = lock.withLock {
+            guard active == nil else { return nil }
+            startSequence += 1
+            return startSequence
+        }
+        guard let requestToken else {
             return .failure(.alreadyRunning)
         }
+        let cancelled = LocalSpeechError.recognitionFailed("cancelled")
 
         switch permission.microphoneStatus() {
         case .authorized:
             break
         case .notDetermined:
-            switch await permission.requestMicrophone() {
+            let result = await permission.requestMicrophone()
+            guard isCurrentStart(requestToken) else {
+                return .failure(cancelled)
+            }
+            switch result {
             case .authorized:
                 break
             case .restricted:
@@ -195,7 +210,11 @@ public final class LocalSpeech: @unchecked Sendable {
         case .authorized:
             break
         case .notDetermined:
-            switch await permission.requestSpeech() {
+            let result = await permission.requestSpeech()
+            guard isCurrentStart(requestToken) else {
+                return .failure(cancelled)
+            }
+            switch result {
             case .authorized:
                 break
             case .restricted:
@@ -209,6 +228,9 @@ public final class LocalSpeech: @unchecked Sendable {
             return .failure(.restricted)
         }
 
+        guard isCurrentStart(requestToken) else {
+            return .failure(cancelled)
+        }
         let recognizer: SpeechRecognizerProviding
         switch resolveRecognizer() {
         case .failure(let error):
@@ -223,6 +245,9 @@ public final class LocalSpeech: @unchecked Sendable {
             return .failure(.onDeviceUnavailable)
         }
 
+        guard isCurrentStart(requestToken) else {
+            return .failure(cancelled)
+        }
         let token = UUID()
         let session = recognizer.makeSession(
             generation: generation,
@@ -235,7 +260,7 @@ public final class LocalSpeech: @unchecked Sendable {
         )
 
         let activated = lock.withLock { () -> Bool in
-            if active != nil {
+            guard startSequence == requestToken, active == nil else {
                 return false
             }
             active = ActiveSession(generation: generation, token: token, session: session)
@@ -243,9 +268,15 @@ public final class LocalSpeech: @unchecked Sendable {
         }
         guard activated else {
             session.cancel()
-            return .failure(.alreadyRunning)
+            return .failure(cancelled)
         }
         return .success(())
+    }
+
+    private func isCurrentStart(_ requestToken: Int) -> Bool {
+        lock.withLock {
+            startSequence == requestToken && active == nil
+        }
     }
 
     /// Forwards one buffer to the active session.
@@ -342,9 +373,11 @@ public final class LocalSpeech: @unchecked Sendable {
         }
     }
 
-    /// Cancels the active session and ignores any late callbacks.
+    /// Cancels the active session, invalidates any pending start, and ignores
+    /// any late callbacks.
     public func cancel() {
         let current = lock.withLock { () -> ActiveSession? in
+            startSequence += 1
             let current = active
             active = nil
             if let waiter = current?.waiter {

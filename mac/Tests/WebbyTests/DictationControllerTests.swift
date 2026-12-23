@@ -18,6 +18,30 @@ private enum TestCaptureFailure: Error {
     case boom
 }
 
+private func makeTestBuffer(
+    sampleRate: Double = 16_000,
+    frames: Int,
+    base: Float
+) throws -> AVAudioPCMBuffer {
+    let format = try #require(
+        AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: 1,
+            interleaved: false
+        )
+    )
+    let buffer = try #require(
+        AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))
+    )
+    buffer.frameLength = AVAudioFrameCount(frames)
+    let data = try #require(buffer.floatChannelData)
+    for frame in 0..<frames {
+        data[0][frame] = base + Float(frame)
+    }
+    return buffer
+}
+
 @MainActor
 private final class FakeCapture: DictationCapturing {
     let log: EventLog
@@ -64,6 +88,8 @@ private final class FakeRecognizer: DictationRecognizing {
     var holdsFinish = false
     var finishContinuations: [CheckedContinuation<[SpeechSegment], Never>] = []
     var finishCount = 0
+    var appendedValues: [[Float]] = []
+    var onAppend: (() -> Void)?
 
     var capabilityCount = 0
     var cancelCount = 0
@@ -96,7 +122,15 @@ private final class FakeRecognizer: DictationRecognizing {
 
     @discardableResult
     func append(_ buffer: AVAudioPCMBuffer) -> Bool {
-        true
+        log.entries.append("recognizer.append")
+        let frames = Int(buffer.frameLength)
+        if let data = buffer.floatChannelData, buffer.format.channelCount > 0 {
+            appendedValues.append(Array(UnsafeBufferPointer(start: data[0], count: frames)))
+        } else {
+            appendedValues.append([])
+        }
+        onAppend?()
+        return true
     }
 
     func finish() async -> [SpeechSegment] {
@@ -201,7 +235,11 @@ private final class Harness {
     let output: Output
     let controller: DictationController
 
-    init(maxDuration: Duration = .seconds(120)) {
+    init(
+        maxDuration: Duration = .seconds(120),
+        ingress: AudioIngress? = nil,
+        nextChunk: (@MainActor () -> AudioIngress.Chunk?)? = nil
+    ) {
         let log = EventLog()
         let capture = FakeCapture(log: log)
         let recognizer = FakeRecognizer(log: log)
@@ -216,6 +254,8 @@ private final class Harness {
         self.controller = DictationController(
             capture: capture,
             recognizer: recognizer,
+            ingress: ingress,
+            nextChunk: nextChunk,
             maxDuration: maxDuration,
             sleep: { duration in await sleeper.sleep(duration) },
             onText: { text in output.texts.append(text) },
@@ -232,6 +272,15 @@ private final class Harness {
                 return
             }
             await Task.yield()
+        }
+    }
+
+    private func waitUntilEventually(_ condition: () -> Bool) async {
+        for _ in 0..<200 {
+            if condition() {
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(5))
         }
     }
 
@@ -649,5 +698,150 @@ private final class Harness {
         #expect(!h.capture.isRunning)
         #expect(h.recognizer.cancelCount == 1)
         #expect(h.output.errors == ["microphoneDenied"])
+    }
+
+    @Test func startResetsLatchedFailureFromPreviousSession() async throws {
+        let ingress = try AudioIngress(
+            configuration: .init(slots: 2, maxFrames: 8, maxChannels: 1)
+        )
+        let h = Harness(ingress: ingress)
+
+        await h.controller.start()
+        #expect(h.controller.state == .recording)
+        let stale = try makeTestBuffer(frames: 2, base: 10)
+        #expect(ingress.publish(stale))
+        #expect(ingress.publish(stale))
+        #expect(!ingress.publish(stale))
+        #expect(ingress.failure == .overflow)
+
+        h.controller.cancel()
+        #expect(h.controller.state == .idle)
+        #expect(ingress.pendingCount == 0)
+        #expect(ingress.failure == .overflow)
+
+        await h.controller.start()
+
+        #expect(h.controller.state == .recording)
+        #expect(ingress.failure == nil)
+        let fresh = try makeTestBuffer(frames: 2, base: 30)
+        #expect(ingress.publish(fresh))
+        await waitUntilEventually { h.recognizer.appendedValues.count == 1 }
+        #expect(h.recognizer.appendedValues == [[30, 31]])
+        #expect(h.controller.state == .recording)
+
+        h.controller.cancel()
+    }
+
+    @Test func newSessionDropsAudioQueuedAfterPreviousSession() async throws {
+        let ingress = try AudioIngress(
+            configuration: .init(slots: 4, maxFrames: 8, maxChannels: 1)
+        )
+        let h = Harness(ingress: ingress)
+
+        await h.controller.start()
+        #expect(h.controller.state == .recording)
+        h.controller.cancel()
+        #expect(h.controller.state == .idle)
+
+        let stale = try makeTestBuffer(frames: 2, base: 10)
+        #expect(ingress.publish(stale))
+        #expect(ingress.pendingCount == 1)
+
+        await h.controller.start()
+        #expect(h.controller.state == .recording)
+        #expect(ingress.pendingCount == 0)
+        for _ in 0..<20 {
+            await Task.yield()
+        }
+        #expect(h.recognizer.appendedValues.isEmpty)
+
+        let fresh = try makeTestBuffer(frames: 2, base: 40)
+        #expect(ingress.publish(fresh))
+        await waitUntilEventually { h.recognizer.appendedValues.count == 1 }
+        #expect(h.recognizer.appendedValues == [[40, 41]])
+        #expect(h.controller.state == .recording)
+
+        h.controller.cancel()
+    }
+
+    @Test func cancelDiscardsQueuedIngressAudioWithoutAppending() async throws {
+        let ingress = try AudioIngress(
+            configuration: .init(slots: 4, maxFrames: 8, maxChannels: 1)
+        )
+        let h = Harness(ingress: ingress)
+
+        await h.controller.start()
+        #expect(h.controller.state == .recording)
+        let stale = try makeTestBuffer(frames: 2, base: 7)
+        #expect(ingress.publish(stale))
+
+        h.controller.cancel()
+
+        #expect(h.controller.state == .idle)
+        #expect(ingress.pendingCount == 0)
+        for _ in 0..<20 {
+            await Task.yield()
+        }
+        #expect(h.recognizer.appendedValues.isEmpty)
+        #expect(h.recognizer.finishCount == 0)
+
+        await h.controller.start()
+        for _ in 0..<20 {
+            await Task.yield()
+        }
+        #expect(h.recognizer.appendedValues.isEmpty)
+        h.controller.cancel()
+    }
+
+    @Test func stopDrainsQueuedIngressChunksInOrderBeforeFinish() async throws {
+        let ingress = try AudioIngress(
+            configuration: .init(slots: 4, maxFrames: 8, maxChannels: 1)
+        )
+        let h = Harness(ingress: ingress)
+
+        await h.controller.start()
+        #expect(h.controller.state == .recording)
+        let first = try makeTestBuffer(frames: 3, base: 10)
+        let second = try makeTestBuffer(frames: 2, base: 20)
+        #expect(ingress.publish(first))
+        #expect(ingress.publish(second))
+
+        await h.controller.stop()
+
+        #expect(h.controller.state == .idle)
+        #expect(ingress.pendingCount == 0)
+        #expect(h.recognizer.appendedValues == [[10, 11, 12], [20, 21]])
+        #expect(h.recognizer.finishCount == 1)
+        let lastAppend = h.log.entries.lastIndex(of: "recognizer.append")
+        let finish = h.log.entries.firstIndex(of: "recognizer.finish")
+        #expect(lastAppend != nil)
+        #expect(finish != nil)
+        if let lastAppend, let finish {
+            #expect(lastAppend < finish)
+        }
+    }
+
+    @Test func stopDrainStopsWhenSessionIsInvalidated() async throws {
+        let ingress = try AudioIngress(
+            configuration: .init(slots: 4, maxFrames: 8, maxChannels: 1)
+        )
+        let h = Harness(ingress: ingress)
+
+        await h.controller.start()
+        let first = try makeTestBuffer(frames: 2, base: 10)
+        let second = try makeTestBuffer(frames: 2, base: 20)
+        #expect(ingress.publish(first))
+        #expect(ingress.publish(second))
+        h.recognizer.onAppend = {
+            h.controller.cancel()
+        }
+
+        await h.controller.stop()
+
+        #expect(h.controller.state == .idle)
+        #expect(h.recognizer.appendedValues == [[10, 11]])
+        #expect(h.recognizer.finishCount == 0)
+        #expect(h.recognizer.cancelCount == 1)
+        #expect(ingress.pendingCount == 0)
     }
 }

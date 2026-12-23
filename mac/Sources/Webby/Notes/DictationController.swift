@@ -159,6 +159,7 @@ final class DictationController: DictationControlling {
             return
         }
 
+        ingress?.reset()
         setState(.preparing)
         do {
             try capture.startCapture()
@@ -197,14 +198,34 @@ final class DictationController: DictationControlling {
         guard state == .recording else { return }
         let activeToken = token
 
-        // Turn the hardware off before waiting for recognition to finalize.
+        // Turn the hardware off before draining the ingress and waiting for
+        // recognition to finalize.
         capture.stopCapture()
-        cancelPump()
+        let pump = pumpTask
+        pumpTask = nil
+        pump?.cancel()
+        _ = await pump?.value
         guard token == activeToken, state == .recording else { return }
 
         setState(.stopping)
         limitTask?.cancel()
         limitTask = nil
+
+        if hasAudioSource {
+            while token == activeToken, state == .stopping, let chunk = nextChunk() {
+                switch consumeChunk(chunk, activeToken: activeToken, expectedState: .stopping) {
+                case .appended, .skipped:
+                    continue
+                case .stale:
+                    return
+                case .failed(let message):
+                    handleFailure(.recognitionFailed(message))
+                    return
+                }
+            }
+        }
+        guard token == activeToken, state == .stopping else { return }
+        ingress?.removeAll()
 
         let segments = await recognizer.finish()
         guard token == activeToken, state == .stopping else { return }
@@ -229,6 +250,7 @@ final class DictationController: DictationControlling {
         guard state != .idle else { return }
         token += 1
         cancelPump()
+        ingress?.removeAll()
         setState(.idle)
         limitTask?.cancel()
         limitTask = nil
@@ -246,6 +268,7 @@ final class DictationController: DictationControlling {
         guard state == .recording || state == .stopping else { return }
         token += 1
         cancelPump()
+        ingress?.removeAll()
         setState(Self.failureState(for: error))
         limitTask?.cancel()
         limitTask = nil
@@ -255,6 +278,42 @@ final class DictationController: DictationControlling {
         recognizer.onError = nil
         deliveredSegmentCount = 0
         onError?(Self.message(for: error))
+    }
+
+    private enum ChunkResult {
+        case appended
+        case skipped
+        case stale
+        case failed(String)
+    }
+
+    private func consumeChunk(
+        _ chunk: AudioIngress.Chunk,
+        activeToken: Int,
+        expectedState: State
+    ) -> ChunkResult {
+        guard token == activeToken, state == expectedState else {
+            return .stale
+        }
+        guard chunk.frames >= 0 else {
+            return .failed("invalid audio chunk")
+        }
+        guard chunk.frames > 0 else {
+            return .skipped
+        }
+        guard let buffer = Self.makeBuffer(from: chunk) else {
+            return .failed("invalid audio chunk")
+        }
+        guard token == activeToken, state == expectedState else {
+            return .stale
+        }
+        if !recognizer.append(buffer) {
+            guard token == activeToken, state == expectedState else {
+                return .stale
+            }
+            return .failed("recognizer rejected audio")
+        }
+        return .appended
     }
 
     private func startPump(for activeToken: Int) {
@@ -277,19 +336,13 @@ final class DictationController: DictationControlling {
                     continue
                 }
                 guard !Task.isCancelled else { return }
-                guard self.token == activeToken, self.state == .recording else { return }
-                guard chunk.frames >= 0 else {
-                    self.handleFailure(.recognitionFailed("invalid audio chunk"))
+                switch self.consumeChunk(chunk, activeToken: activeToken, expectedState: .recording) {
+                case .appended, .skipped:
+                    continue
+                case .stale:
                     return
-                }
-                guard chunk.frames > 0 else { continue }
-                guard let buffer = Self.makeBuffer(from: chunk) else {
-                    self.handleFailure(.recognitionFailed("invalid audio chunk"))
-                    return
-                }
-                if !self.recognizer.append(buffer) {
-                    guard self.token == activeToken, self.state == .recording else { return }
-                    self.handleFailure(.recognitionFailed("recognizer rejected audio"))
+                case .failed(let message):
+                    self.handleFailure(.recognitionFailed(message))
                     return
                 }
             }

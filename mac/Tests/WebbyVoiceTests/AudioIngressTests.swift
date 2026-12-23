@@ -218,6 +218,67 @@ private func fillFloatChannels(_ buffer: AVAudioPCMBuffer, base: Float = 0) thro
     #expect(!ingress.publish(buffer))
 }
 
+@Test func ingressResetClearsPendingFailureAndReusesStorage() throws {
+    let ingress = try AudioIngress(
+        configuration: .init(slots: 1, maxFrames: 8, maxChannels: 1)
+    )
+    let first = try makeBuffer(channels: 1, frames: 2)
+    try fillFloatChannels(first, base: 10)
+    #expect(ingress.publish(first))
+    #expect(!ingress.publish(first))
+    #expect(ingress.failure == .overflow)
+    #expect(ingress.pendingCount == 1)
+
+    ingress.reset()
+
+    #expect(!ingress.isClosed)
+    #expect(ingress.failure == nil)
+    #expect(ingress.pendingCount == 0)
+    #expect(ingress.next() == nil)
+
+    let second = try makeBuffer(channels: 1, frames: 3)
+    try fillFloatChannels(second, base: 50)
+    #expect(ingress.publish(second))
+    #expect(ingress.pendingCount == 1)
+    #expect(ingress.next()?.channels == [[50, 51, 52]])
+    #expect(ingress.failure == nil)
+}
+
+@Test func ingressResetClearsInvalidFormatFailure() throws {
+    let ingress = try AudioIngress(
+        configuration: .init(slots: 2, maxFrames: 8, maxChannels: 1)
+    )
+    let interleaved = try makeBuffer(channels: 2, frames: 4, interleaved: true)
+    #expect(!ingress.publish(interleaved))
+    #expect(ingress.failure == .invalidFormat)
+
+    ingress.reset()
+
+    #expect(ingress.failure == nil)
+    let valid = try makeBuffer(channels: 1, frames: 2)
+    #expect(ingress.publish(valid))
+    #expect(ingress.next()?.channels == [[0, 1]])
+}
+
+@Test func ingressResetPreservesClosed() throws {
+    let ingress = try AudioIngress(
+        configuration: .init(slots: 1, maxFrames: 8, maxChannels: 1)
+    )
+    let buffer = try makeBuffer(channels: 1, frames: 2)
+    try fillFloatChannels(buffer)
+    #expect(ingress.publish(buffer))
+    ingress.close()
+
+    ingress.reset()
+
+    #expect(ingress.isClosed)
+    #expect(ingress.failure == .closed)
+    #expect(ingress.pendingCount == 0)
+    #expect(ingress.next() == nil)
+    #expect(!ingress.publish(buffer))
+    #expect(ingress.failure == .closed)
+}
+
 @Test func ingressInvalidConfigurationThrows() {
     let invalid = [
         AudioIngress.Configuration(slots: 0, maxFrames: 8, maxChannels: 1),
