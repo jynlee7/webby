@@ -1,0 +1,654 @@
+import Foundation
+import Testing
+import WebbyVoice
+@testable import Webby
+
+@MainActor
+private final class EventLog {
+    var entries: [String] = []
+}
+
+private final class Output: @unchecked Sendable {
+    var texts: [String] = []
+    var errors: [String] = []
+}
+
+private enum TestCaptureFailure: Error {
+    case boom
+}
+
+@MainActor
+private final class FakeCapture: DictationCapturing {
+    let log: EventLog
+    private(set) var isRunning = false
+    var startCount = 0
+    var stopCount = 0
+    var startError: Error?
+    var onStartCapture: (() -> Void)?
+
+    init(log: EventLog) {
+        self.log = log
+    }
+
+    func startCapture() throws {
+        startCount += 1
+        log.entries.append("capture.start")
+        if let startError {
+            throw startError
+        }
+        isRunning = true
+        onStartCapture?()
+    }
+
+    func stopCapture() {
+        stopCount += 1
+        log.entries.append("capture.stop")
+        isRunning = false
+    }
+}
+
+@MainActor
+private final class FakeRecognizer: DictationRecognizing {
+    let log: EventLog
+    var onFinalText: ((String) -> Void)?
+    var onError: ((LocalSpeechError) -> Void)?
+
+    var capabilityValue: SpeechCapability = .available
+    var startResult: Result<Void, LocalSpeechError> = .success(())
+    var holdsStart = false
+    var startContinuations: [CheckedContinuation<Result<Void, LocalSpeechError>, Never>] = []
+    var generations: [Int] = []
+
+    var finishSegments: [SpeechSegment] = []
+    var holdsFinish = false
+    var finishContinuations: [CheckedContinuation<[SpeechSegment], Never>] = []
+    var finishCount = 0
+
+    var capabilityCount = 0
+    var cancelCount = 0
+
+    init(log: EventLog) {
+        self.log = log
+    }
+
+    func capability() -> SpeechCapability {
+        capabilityCount += 1
+        log.entries.append("capability")
+        return capabilityValue
+    }
+
+    func start(generation: Int) async -> Result<Void, LocalSpeechError> {
+        generations.append(generation)
+        log.entries.append("recognizer.start")
+        if holdsStart {
+            return await withCheckedContinuation { continuation in
+                startContinuations.append(continuation)
+            }
+        }
+        return startResult
+    }
+
+    func resumeStart(_ result: Result<Void, LocalSpeechError>, at index: Int = 0) {
+        let continuation = startContinuations.remove(at: index)
+        continuation.resume(returning: result)
+    }
+
+    func finish() async -> [SpeechSegment] {
+        finishCount += 1
+        log.entries.append("recognizer.finish")
+        if holdsFinish {
+            return await withCheckedContinuation { continuation in
+                finishContinuations.append(continuation)
+            }
+        }
+        return finishSegments
+    }
+
+    func resumeFinish(_ segments: [SpeechSegment], at index: Int = 0) {
+        let continuation = finishContinuations.remove(at: index)
+        continuation.resume(returning: segments)
+    }
+
+    func cancel() {
+        cancelCount += 1
+        log.entries.append("recognizer.cancel")
+    }
+
+    func emitFinal(_ text: String) {
+        onFinalText?(text)
+    }
+
+    func emitError(_ error: LocalSpeechError) {
+        onError?(error)
+    }
+}
+
+private final class FakeSleeper: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuations: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var recordedDurations: [Duration] = []
+
+    var pendingCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return continuations.count
+    }
+
+    var durations: [Duration] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedDurations
+    }
+
+    func sleep(_ duration: Duration) async {
+        let id = UUID()
+        lock.lock()
+        recordedDurations.append(duration)
+        lock.unlock()
+
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume()
+                    return
+                }
+                continuations[id] = continuation
+                lock.unlock()
+            }
+        } onCancel: { [self] in
+            lock.lock()
+            let continuation = continuations.removeValue(forKey: id)
+            lock.unlock()
+            continuation?.resume()
+        }
+    }
+
+    func resumeAll() {
+        lock.lock()
+        let pending = Array(continuations.values)
+        continuations.removeAll()
+        lock.unlock()
+        for continuation in pending {
+            continuation.resume()
+        }
+    }
+}
+
+@MainActor
+private final class ManualSleeper {
+    var continuations: [CheckedContinuation<Void, Never>] = []
+
+    func sleep() async {
+        await withCheckedContinuation { continuation in
+            continuations.append(continuation)
+        }
+    }
+
+    func resumeFirst() {
+        guard !continuations.isEmpty else { return }
+        let continuation = continuations.removeFirst()
+        continuation.resume()
+    }
+}
+
+@MainActor
+private final class Harness {
+    let log: EventLog
+    let capture: FakeCapture
+    let recognizer: FakeRecognizer
+    let sleeper: FakeSleeper
+    let output: Output
+    let controller: DictationController
+
+    init(maxDuration: Duration = .seconds(120)) {
+        let log = EventLog()
+        let capture = FakeCapture(log: log)
+        let recognizer = FakeRecognizer(log: log)
+        let sleeper = FakeSleeper()
+        let output = Output()
+
+        self.log = log
+        self.capture = capture
+        self.recognizer = recognizer
+        self.sleeper = sleeper
+        self.output = output
+        self.controller = DictationController(
+            capture: capture,
+            recognizer: recognizer,
+            maxDuration: maxDuration,
+            sleep: { duration in await sleeper.sleep(duration) },
+            onText: { text in output.texts.append(text) },
+            onError: { message in output.errors.append(message) }
+        )
+    }
+}
+
+@MainActor
+@Suite struct DictationControllerTests {
+    private func waitUntil(_ condition: () -> Bool) async {
+        for _ in 0..<1_000 {
+            if condition() {
+                return
+            }
+            await Task.yield()
+        }
+    }
+
+    @Test func startMovesThroughStatesAndStartsCaptureOnce() async {
+        let h = Harness()
+        h.recognizer.holdsStart = true
+
+        let task = Task { await h.controller.start() }
+        await waitUntil { h.recognizer.startContinuations.count == 1 }
+        #expect(h.controller.state == .requestingPermission)
+        #expect(h.capture.startCount == 0)
+
+        var stateDuringPrepare: DictationController.State?
+        h.capture.onStartCapture = {
+            stateDuringPrepare = h.controller.state
+        }
+
+        h.recognizer.resumeStart(.success(()))
+        await task.value
+
+        #expect(stateDuringPrepare == .preparing)
+        #expect(h.controller.state == .recording)
+        #expect(h.controller.isRecording)
+        #expect(h.capture.startCount == 1)
+        #expect(h.capture.isRunning)
+        #expect(h.recognizer.generations == [1])
+        await waitUntil { h.sleeper.pendingCount == 1 }
+        #expect(h.sleeper.durations == [.seconds(120)])
+
+        h.controller.cancel()
+    }
+
+    @Test func unavailableCapabilityDoesNotStartRecognizerOrCapture() async {
+        for error in [
+            LocalSpeechError.microphoneDenied,
+            .speechDenied,
+            .unsupportedLocale,
+            .onDeviceUnavailable,
+        ] {
+            let h = Harness()
+            h.recognizer.capabilityValue = .unavailable(error)
+
+            await h.controller.start()
+
+            #expect(h.controller.state == .unavailable(error))
+            #expect(!h.controller.isRecording)
+            #expect(h.recognizer.capabilityCount == 1)
+            #expect(h.recognizer.generations.isEmpty)
+            #expect(h.capture.startCount == 0)
+            #expect(h.sleeper.durations.isEmpty)
+            #expect(h.output.errors == [String(describing: error)])
+        }
+    }
+
+    @Test func startFailuresMapPermissionToUnavailableAndOthersToFailed() async {
+        let cases: [(LocalSpeechError, DictationController.State)] = [
+            (.microphoneDenied, .unavailable(.microphoneDenied)),
+            (.restricted, .unavailable(.restricted)),
+            (.unsupportedLocale, .unavailable(.unsupportedLocale)),
+            (.recognitionFailed("bad"), .failed("recognitionFailed(\"bad\")")),
+            (.alreadyRunning, .failed("alreadyRunning")),
+        ]
+
+        for (error, expected) in cases {
+            let h = Harness()
+            h.recognizer.startResult = .failure(error)
+
+            await h.controller.start()
+
+            #expect(h.controller.state == expected)
+            #expect(h.capture.startCount == 0)
+            #expect(h.capture.stopCount == 0)
+            #expect(h.recognizer.generations == [1])
+            #expect(h.output.errors == [String(describing: error)])
+        }
+    }
+
+    @Test func startFromTerminalStateStartsANewSession() async {
+        let h = Harness()
+        h.recognizer.capabilityValue = .unavailable(.microphoneDenied)
+        await h.controller.start()
+        #expect(h.controller.state == .unavailable(.microphoneDenied))
+
+        h.recognizer.capabilityValue = .available
+        await h.controller.start()
+        #expect(h.controller.state == .recording)
+        #expect(h.capture.startCount == 1)
+        #expect(h.recognizer.generations == [1])
+
+        h.controller.cancel()
+    }
+
+    @Test func captureStartFailureCancelsRecognizerAndFails() async {
+        let h = Harness()
+        h.capture.startError = TestCaptureFailure.boom
+
+        await h.controller.start()
+
+        #expect(h.controller.state == .failed("boom"))
+        #expect(!h.controller.isRecording)
+        #expect(h.capture.startCount == 1)
+        #expect(!h.capture.isRunning)
+        #expect(h.recognizer.cancelCount == 1)
+        #expect(h.recognizer.finishCount == 0)
+        #expect(h.output.errors == ["boom"])
+        #expect(h.sleeper.durations.isEmpty)
+    }
+
+    @Test func cancelDuringPermissionAwaitDoesNotStartCaptureOrRecord() async {
+        let h = Harness()
+        h.recognizer.holdsStart = true
+
+        let task = Task { await h.controller.start() }
+        await waitUntil { h.recognizer.startContinuations.count == 1 }
+        #expect(h.controller.state == .requestingPermission)
+
+        h.controller.cancel()
+        #expect(h.controller.state == .idle)
+        #expect(h.capture.startCount == 0)
+
+        h.recognizer.resumeStart(.success(()))
+        await task.value
+
+        #expect(h.controller.state == .idle)
+        #expect(!h.controller.isRecording)
+        #expect(h.capture.startCount == 0)
+        #expect(h.capture.stopCount == 0)
+        #expect(h.recognizer.cancelCount == 1)
+    }
+
+    @Test func cancelDuringPreparingStopsStartedCaptureAndDoesNotRecord() async {
+        let h = Harness()
+        h.capture.onStartCapture = { [weak controller = h.controller] in
+            controller?.cancel()
+        }
+
+        await h.controller.start()
+
+        #expect(h.controller.state == .idle)
+        #expect(!h.controller.isRecording)
+        #expect(h.capture.startCount == 1)
+        #expect(h.capture.stopCount == 1)
+        #expect(!h.capture.isRunning)
+        #expect(h.recognizer.cancelCount == 1)
+        #expect(h.sleeper.durations.isEmpty)
+    }
+
+    @Test func cancelDuringRecordingStopsHardwareAndIgnoresLateCallbacks() async {
+        let h = Harness()
+        await h.controller.start()
+        #expect(h.controller.state == .recording)
+
+        let staleFinal = h.recognizer.onFinalText
+        let staleError = h.recognizer.onError
+
+        h.controller.cancel()
+
+        #expect(h.controller.state == .idle)
+        #expect(!h.controller.isRecording)
+        #expect(!h.capture.isRunning)
+        #expect(h.capture.stopCount == 1)
+        #expect(h.recognizer.cancelCount == 1)
+        #expect(h.recognizer.finishCount == 0)
+
+        staleFinal?("late")
+        staleError?(.recognitionFailed("late"))
+        h.recognizer.emitFinal("late")
+        h.controller.handleFailure(.recognitionFailed("late"))
+
+        #expect(h.controller.state == .idle)
+        #expect(h.output.texts.isEmpty)
+        #expect(h.capture.stopCount == 1)
+        #expect(h.recognizer.finishCount == 0)
+
+        h.controller.cancel()
+        #expect(h.capture.stopCount == 1)
+        #expect(h.recognizer.cancelCount == 1)
+    }
+
+    @Test func stopStopsCaptureBeforeFinishAndDeliversSegmentsInOrder() async {
+        let h = Harness()
+        await h.controller.start()
+        let generation = h.recognizer.generations.last ?? 0
+        h.recognizer.finishSegments = [
+            SpeechSegment(generation: generation, text: "hello"),
+            SpeechSegment(generation: generation, text: " world"),
+        ]
+
+        await h.controller.stop()
+
+        #expect(h.controller.state == .idle)
+        #expect(!h.controller.isRecording)
+        #expect(!h.capture.isRunning)
+        #expect(h.capture.stopCount == 1)
+        #expect(h.recognizer.finishCount == 1)
+        #expect(h.output.texts == ["hello", " world"])
+
+        let stopIndex = h.log.entries.firstIndex(of: "capture.stop")
+        let finishIndex = h.log.entries.firstIndex(of: "recognizer.finish")
+        #expect(stopIndex != nil)
+        #expect(finishIndex != nil)
+        if let stopIndex, let finishIndex {
+            #expect(stopIndex < finishIndex)
+        }
+    }
+
+    @Test func stopDoesNotDeliverLiveSegmentsTwice() async {
+        let h = Harness()
+        await h.controller.start()
+        let generation = h.recognizer.generations.last ?? 0
+
+        h.recognizer.emitFinal("hello")
+        #expect(h.output.texts == ["hello"])
+        #expect(h.controller.state == .recording)
+
+        h.recognizer.finishSegments = [
+            SpeechSegment(generation: generation, text: "hello"),
+            SpeechSegment(generation: generation, text: " world"),
+        ]
+        await h.controller.stop()
+
+        #expect(h.output.texts == ["hello", " world"])
+        #expect(h.controller.state == .idle)
+    }
+
+    @Test func stopWhenIdleIsNoOpAndDuplicateStopIsIdempotent() async {
+        let h = Harness()
+        await h.controller.stop()
+        #expect(h.controller.state == .idle)
+        #expect(h.capture.stopCount == 0)
+        #expect(h.recognizer.finishCount == 0)
+        #expect(h.output.texts.isEmpty)
+
+        await h.controller.start()
+        h.recognizer.holdsFinish = true
+
+        let task = Task { await h.controller.stop() }
+        await waitUntil { h.recognizer.finishContinuations.count == 1 }
+        #expect(h.controller.state == .stopping)
+
+        await h.controller.stop()
+        #expect(h.capture.stopCount == 1)
+        #expect(h.recognizer.finishCount == 1)
+
+        let generation = h.recognizer.generations.last ?? 0
+        h.recognizer.resumeFinish([SpeechSegment(generation: generation, text: "once")])
+        await task.value
+
+        #expect(h.controller.state == .idle)
+        #expect(h.output.texts == ["once"])
+
+        await h.controller.stop()
+        #expect(h.capture.stopCount == 1)
+        #expect(h.recognizer.finishCount == 1)
+    }
+
+    @Test func cancelWhileStoppingDiscardsPendingSegments() async {
+        let h = Harness()
+        await h.controller.start()
+        h.recognizer.holdsFinish = true
+
+        let task = Task { await h.controller.stop() }
+        await waitUntil { h.recognizer.finishContinuations.count == 1 }
+        #expect(h.controller.state == .stopping)
+
+        h.controller.cancel()
+        #expect(h.controller.state == .idle)
+        #expect(h.recognizer.cancelCount == 1)
+
+        let generation = h.recognizer.generations.last ?? 0
+        h.recognizer.resumeFinish([SpeechSegment(generation: generation, text: "discard")])
+        await task.value
+
+        #expect(h.controller.state == .idle)
+        #expect(h.output.texts.isEmpty)
+    }
+
+    @Test func maxDurationTriggersStopForCurrentSession() async {
+        let h = Harness(maxDuration: .seconds(30))
+        await h.controller.start()
+        await waitUntil { h.sleeper.pendingCount == 1 }
+        #expect(h.sleeper.durations == [.seconds(30)])
+
+        let generation = h.recognizer.generations.last ?? 0
+        h.recognizer.finishSegments = [SpeechSegment(generation: generation, text: "limit")]
+        h.sleeper.resumeAll()
+        await waitUntil { h.controller.state == .idle }
+
+        #expect(h.controller.state == .idle)
+        #expect(h.capture.stopCount == 1)
+        #expect(h.recognizer.finishCount == 1)
+        #expect(h.output.texts == ["limit"])
+    }
+
+    @Test func maxDurationOnlyStopsCurrentTokenAfterRestart() async {
+        let log = EventLog()
+        let capture = FakeCapture(log: log)
+        let recognizer = FakeRecognizer(log: log)
+        let output = Output()
+        let sleeper = ManualSleeper()
+        let controller = DictationController(
+            capture: capture,
+            recognizer: recognizer,
+            maxDuration: .seconds(30),
+            sleep: { _ in await sleeper.sleep() },
+            onText: { output.texts.append($0) },
+            onError: { output.errors.append($0) }
+        )
+
+        await controller.start()
+        await waitUntil { sleeper.continuations.count == 1 }
+        controller.cancel()
+        #expect(capture.stopCount == 1)
+
+        await controller.start()
+        await waitUntil { sleeper.continuations.count == 2 }
+        #expect(controller.state == .recording)
+
+        // Resume the cancelled first session's sleep. It must not stop the new one.
+        sleeper.resumeFirst()
+        await Task.yield()
+        await Task.yield()
+        #expect(controller.state == .recording)
+        #expect(capture.stopCount == 1)
+        #expect(recognizer.finishCount == 0)
+        #expect(output.texts.isEmpty)
+
+        let generation = recognizer.generations.last ?? 0
+        recognizer.finishSegments = [SpeechSegment(generation: generation, text: "new")]
+        sleeper.resumeFirst()
+        await waitUntil { controller.state == .idle }
+
+        #expect(controller.state == .idle)
+        #expect(capture.stopCount == 2)
+        #expect(recognizer.finishCount == 1)
+        #expect(output.texts == ["new"])
+    }
+
+    @Test func restartAfterCancelUsesNewGenerationAndIgnoresStaleCallbacks() async {
+        let h = Harness()
+        await h.controller.start()
+        let firstGeneration = h.recognizer.generations[0]
+        let staleFinal = h.recognizer.onFinalText
+        let staleError = h.recognizer.onError
+
+        h.controller.cancel()
+        await h.controller.start()
+
+        #expect(h.recognizer.generations.count == 2)
+        #expect(h.recognizer.generations[1] > firstGeneration)
+        #expect(h.controller.state == .recording)
+        #expect(h.capture.isRunning)
+        #expect(h.capture.stopCount == 1)
+
+        staleFinal?("stale")
+        staleError?(.recognitionFailed("stale"))
+        #expect(h.output.texts.isEmpty)
+        #expect(h.controller.state == .recording)
+
+        h.recognizer.emitFinal("fresh")
+        #expect(h.output.texts == ["fresh"])
+        #expect(h.controller.state == .recording)
+
+        h.controller.cancel()
+        #expect(h.capture.stopCount == 2)
+    }
+
+    @Test func committedTextIsNotRevokedByCancel() async {
+        let h = Harness()
+        await h.controller.start()
+        let generation = h.recognizer.generations.last ?? 0
+        h.recognizer.finishSegments = [
+            SpeechSegment(generation: generation, text: "committed")
+        ]
+        await h.controller.stop()
+        #expect(h.output.texts == ["committed"])
+
+        await h.controller.start()
+        h.recognizer.emitFinal("live")
+        #expect(h.output.texts == ["committed", "live"])
+
+        h.controller.cancel()
+        #expect(h.output.texts == ["committed", "live"])
+        #expect(h.controller.state == .idle)
+    }
+
+    @Test func recognizerErrorWhileRecordingStopsCaptureAndFails() async {
+        let h = Harness()
+        await h.controller.start()
+        h.recognizer.emitFinal("before")
+
+        h.recognizer.emitError(.recognitionFailed("bad"))
+
+        #expect(h.controller.state == .failed("recognitionFailed(\"bad\")"))
+        #expect(!h.controller.isRecording)
+        #expect(h.capture.stopCount == 1)
+        #expect(!h.capture.isRunning)
+        #expect(h.recognizer.cancelCount == 1)
+        #expect(h.output.texts == ["before"])
+        #expect(h.output.errors == ["recognitionFailed(\"bad\")"])
+
+        h.recognizer.emitFinal("late")
+        #expect(h.output.texts == ["before"])
+        #expect(h.controller.state == .failed("recognitionFailed(\"bad\")"))
+    }
+
+    @Test func recognizerPermissionErrorBecomesUnavailable() async {
+        let h = Harness()
+        await h.controller.start()
+
+        h.recognizer.emitError(.microphoneDenied)
+
+        #expect(h.controller.state == .unavailable(.microphoneDenied))
+        #expect(h.capture.stopCount == 1)
+        #expect(!h.capture.isRunning)
+        #expect(h.recognizer.cancelCount == 1)
+        #expect(h.output.errors == ["microphoneDenied"])
+    }
+}
