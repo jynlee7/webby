@@ -89,28 +89,20 @@ public final class LocalSpeech: @unchecked Sendable {
     /// Emitted when a non-empty final segment is produced.
     public var onSegment: ((SpeechSegment) -> Void)? {
         get {
-            lock.lock()
-            defer { lock.unlock() }
-            return _onSegment
+            lock.withLock { _onSegment }
         }
         set {
-            lock.lock()
-            _onSegment = newValue
-            lock.unlock()
+            lock.withLock { _onSegment = newValue }
         }
     }
 
     /// Emitted for session errors and finish timeouts.
     public var onError: ((LocalSpeechError) -> Void)? {
         get {
-            lock.lock()
-            defer { lock.unlock() }
-            return _onError
+            lock.withLock { _onError }
         }
         set {
-            lock.lock()
-            _onError = newValue
-            lock.unlock()
+            lock.withLock { _onError = newValue }
         }
     }
 
@@ -176,9 +168,7 @@ public final class LocalSpeech: @unchecked Sendable {
     /// only made when the corresponding status is `.notDetermined`. On-device
     /// recognition is required; cloud fallback is never attempted.
     public func start(generation: Int) async -> Result<Void, LocalSpeechError> {
-        lock.lock()
-        let alreadyActive = active != nil
-        lock.unlock()
+        let alreadyActive = lock.withLock { active != nil }
         if alreadyActive {
             return .failure(.alreadyRunning)
         }
@@ -244,14 +234,17 @@ public final class LocalSpeech: @unchecked Sendable {
             }
         )
 
-        lock.lock()
-        if active != nil {
-            lock.unlock()
+        let activated = lock.withLock { () -> Bool in
+            if active != nil {
+                return false
+            }
+            active = ActiveSession(generation: generation, token: token, session: session)
+            return true
+        }
+        guard activated else {
             session.cancel()
             return .failure(.alreadyRunning)
         }
-        active = ActiveSession(generation: generation, token: token, session: session)
-        lock.unlock()
         return .success(())
     }
 
@@ -260,14 +253,17 @@ public final class LocalSpeech: @unchecked Sendable {
     /// Returns `false` when no session is running or the session rejects the
     /// buffer. Buffers are forwarded as-is; no padded frames are emitted.
     public func append(_ buffer: AVAudioPCMBuffer) -> Bool {
-        lock.lock()
-        guard let current = active else {
-            lock.unlock()
+        let activeSession: (session: SpeechSession, token: UUID)? = lock.withLock {
+            guard let current = active else {
+                return nil
+            }
+            return (current.session, current.token)
+        }
+        guard let activeSession else {
             return false
         }
-        let session = current.session
-        let token = current.token
-        lock.unlock()
+        let session = activeSession.session
+        let token = activeSession.token
 
         do {
             try session.append(buffer)
@@ -286,17 +282,20 @@ public final class LocalSpeech: @unchecked Sendable {
     public func finish() async -> [SpeechSegment] {
         let waiter = FinishWaiter()
 
-        lock.lock()
-        guard var current = active else {
-            lock.unlock()
+        let started: (generation: Int, token: UUID, session: SpeechSession)? = lock.withLock {
+            guard var current = active else {
+                return nil
+            }
+            current.waiter = waiter
+            active = current
+            return (current.generation, current.token, current.session)
+        }
+        guard let started else {
             return []
         }
-        let generation = current.generation
-        let token = current.token
-        let session = current.session
-        current.waiter = waiter
-        active = current
-        lock.unlock()
+        let generation = started.generation
+        let token = started.token
+        let session = started.session
 
         session.finish()
 
@@ -314,27 +313,26 @@ public final class LocalSpeech: @unchecked Sendable {
         case .cancelled:
             return []
         case .completed:
-            lock.lock()
-            let segments: [SpeechSegment]
-            if let current = active, current.token == token {
-                segments = current.segments
-                active = nil
-            } else {
-                segments = []
+            let segments: [SpeechSegment] = lock.withLock {
+                if let current = active, current.token == token {
+                    let segments = current.segments
+                    active = nil
+                    return segments
+                }
+                return []
             }
-            lock.unlock()
             return segments
         case .timedOut:
-            lock.lock()
-            var segments: [SpeechSegment] = []
-            var shouldReport = false
-            if let current = active, current.token == token {
-                segments = current.segments
-                active = nil
-                shouldReport = true
+            let (segments, shouldReport, callback): ([SpeechSegment], Bool, ((LocalSpeechError) -> Void)?) = lock.withLock {
+                var segments: [SpeechSegment] = []
+                var shouldReport = false
+                if let current = active, current.token == token {
+                    segments = current.segments
+                    active = nil
+                    shouldReport = true
+                }
+                return (segments, shouldReport, _onError)
             }
-            let callback = _onError
-            lock.unlock()
 
             session.cancel()
             if shouldReport {
@@ -346,13 +344,14 @@ public final class LocalSpeech: @unchecked Sendable {
 
     /// Cancels the active session and ignores any late callbacks.
     public func cancel() {
-        lock.lock()
-        let current = active
-        active = nil
-        if let waiter = current?.waiter {
-            _ = waiter.resolve(.cancelled)
+        let current = lock.withLock { () -> ActiveSession? in
+            let current = active
+            active = nil
+            if let waiter = current?.waiter {
+                _ = waiter.resolve(.cancelled)
+            }
+            return current
         }
-        lock.unlock()
         current?.session.cancel()
     }
 
@@ -364,74 +363,68 @@ public final class LocalSpeech: @unchecked Sendable {
     }
 
     private func handleFinalText(_ text: String, token: UUID) {
-        var segment: SpeechSegment?
-        var callback: ((SpeechSegment) -> Void)?
-
-        lock.lock()
-        guard var current = active, current.token == token else {
-            lock.unlock()
-            return
-        }
-        if let waiter = current.waiter, waiter.isTimedOut {
-            lock.unlock()
-            return
-        }
-
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            let emit: String?
-            if current.lastRawText.isEmpty {
-                emit = trimmed
-            } else if trimmed == current.lastRawText {
-                emit = nil
-            } else if trimmed.hasPrefix(current.lastRawText) {
-                let suffix = String(trimmed.dropFirst(current.lastRawText.count))
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                emit = suffix.isEmpty ? nil : suffix
-            } else {
-                emit = trimmed
+        let emission: (segment: SpeechSegment, callback: (SpeechSegment) -> Void)? = lock.withLock {
+            guard var current = active, current.token == token else {
+                return nil
+            }
+            if let waiter = current.waiter, waiter.isTimedOut {
+                return nil
             }
 
-            current.lastRawText = trimmed
-            if let emit {
-                let newSegment = SpeechSegment(
-                    generation: current.generation,
-                    text: emit
-                )
-                current.segments.append(newSegment)
-                segment = newSegment
-                callback = _onSegment
+            var emission: (segment: SpeechSegment, callback: (SpeechSegment) -> Void)?
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let emit: String?
+                if current.lastRawText.isEmpty {
+                    emit = trimmed
+                } else if trimmed == current.lastRawText {
+                    emit = nil
+                } else if trimmed.hasPrefix(current.lastRawText) {
+                    let suffix = String(trimmed.dropFirst(current.lastRawText.count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    emit = suffix.isEmpty ? nil : suffix
+                } else {
+                    emit = trimmed
+                }
+
+                current.lastRawText = trimmed
+                if let emit {
+                    let newSegment = SpeechSegment(
+                        generation: current.generation,
+                        text: emit
+                    )
+                    current.segments.append(newSegment)
+                    if let callback = _onSegment {
+                        emission = (newSegment, callback)
+                    }
+                }
             }
+
+            if let waiter = current.waiter {
+                _ = waiter.resolve(.completed)
+            }
+            active = current
+            return emission
         }
 
-        if let waiter = current.waiter {
-            _ = waiter.resolve(.completed)
-        }
-        active = current
-        lock.unlock()
-
-        if let segment, let callback {
-            callback(segment)
+        if let emission {
+            emission.callback(emission.segment)
         }
     }
 
     private func handleError(_ error: LocalSpeechError, token: UUID) {
-        var callback: ((LocalSpeechError) -> Void)?
-
-        lock.lock()
-        guard let current = active, current.token == token else {
-            lock.unlock()
-            return
-        }
-        if let waiter = current.waiter {
-            if waiter.isTimedOut {
-                lock.unlock()
-                return
+        let callback: ((LocalSpeechError) -> Void)? = lock.withLock {
+            guard let current = active, current.token == token else {
+                return nil
             }
-            _ = waiter.resolve(.completed)
+            if let waiter = current.waiter {
+                if waiter.isTimedOut {
+                    return nil
+                }
+                _ = waiter.resolve(.completed)
+            }
+            return _onError
         }
-        callback = _onError
-        lock.unlock()
 
         callback?(error)
     }
@@ -441,17 +434,17 @@ public final class LocalSpeech: @unchecked Sendable {
         token: UUID,
         waiter: FinishWaiter
     ) {
-        lock.lock()
-        if let current = active,
-           current.token == token,
-           current.generation == generation,
-           current.waiter === waiter
-        {
-            _ = waiter.resolve(.timedOut)
-        } else {
-            _ = waiter.resolve(.cancelled)
+        lock.withLock {
+            if let current = active,
+               current.token == token,
+               current.generation == generation,
+               current.waiter === waiter
+            {
+                _ = waiter.resolve(.timedOut)
+            } else {
+                _ = waiter.resolve(.cancelled)
+            }
         }
-        lock.unlock()
     }
 }
 
@@ -468,39 +461,41 @@ private final class FinishWaiter: @unchecked Sendable {
 
     func wait() async -> Outcome {
         await withCheckedContinuation { continuation in
-            lock.lock()
-            if let outcome {
-                lock.unlock()
-                continuation.resume(returning: outcome)
-            } else {
+            let immediate: Outcome? = lock.withLock {
+                if let outcome {
+                    return outcome
+                }
                 self.continuation = continuation
-                lock.unlock()
+                return nil
+            }
+            if let immediate {
+                continuation.resume(returning: immediate)
             }
         }
     }
 
     @discardableResult
     func resolve(_ outcome: Outcome) -> Bool {
-        lock.lock()
-        if self.outcome != nil {
-            lock.unlock()
-            return false
+        let (didResolve, continuation): (Bool, CheckedContinuation<Outcome, Never>?) = lock.withLock {
+            if self.outcome != nil {
+                return (false, nil)
+            }
+            self.outcome = outcome
+            let continuation = self.continuation
+            self.continuation = nil
+            return (true, continuation)
         }
-        self.outcome = outcome
-        let continuation = self.continuation
-        self.continuation = nil
-        lock.unlock()
         continuation?.resume(returning: outcome)
-        return true
+        return didResolve
     }
 
     var isTimedOut: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if case .timedOut = outcome {
-            return true
+        lock.withLock {
+            if case .timedOut = outcome {
+                return true
+            }
+            return false
         }
-        return false
     }
 }
 
@@ -572,9 +567,7 @@ private final class LiveSpeechSession: SpeechSession, @unchecked Sendable {
     }
 
     func append(_ buffer: AVAudioPCMBuffer) throws {
-        lock.lock()
-        let active = !ended && !cancelled
-        lock.unlock()
+        let active = lock.withLock { !ended && !cancelled }
         guard active else {
             return
         }
@@ -582,59 +575,60 @@ private final class LiveSpeechSession: SpeechSession, @unchecked Sendable {
     }
 
     func finish() {
-        lock.lock()
-        if ended || cancelled {
-            lock.unlock()
+        let shouldEnd = lock.withLock { () -> Bool in
+            if ended || cancelled {
+                return false
+            }
+            ended = true
+            return true
+        }
+        guard shouldEnd else {
             return
         }
-        ended = true
-        lock.unlock()
         request.endAudio()
     }
 
     func cancel() {
-        lock.lock()
-        if cancelled {
-            lock.unlock()
+        let (didCancel, task): (Bool, SFSpeechRecognitionTask?) = lock.withLock {
+            if cancelled {
+                return (false, nil)
+            }
+            cancelled = true
+            return (true, self.task)
+        }
+        guard didCancel else {
             return
         }
-        cancelled = true
-        let task = self.task
-        lock.unlock()
         task?.cancel()
         request.endAudio()
     }
 
     private func handle(result: SFSpeechRecognitionResult?, error: Error?) {
-        lock.lock()
-        let inactive = cancelled || completed
-        lock.unlock()
+        let inactive = lock.withLock { cancelled || completed }
         if inactive {
             return
         }
 
         if let result, result.isFinal {
-            lock.lock()
-            if cancelled || completed {
-                lock.unlock()
-                return
+            let callback: ((String) -> Void)? = lock.withLock {
+                if cancelled || completed {
+                    return nil
+                }
+                completed = true
+                return onFinalText
             }
-            completed = true
-            let callback = onFinalText
-            lock.unlock()
             callback?(result.bestTranscription.formattedString)
             return
         }
 
         if let error {
-            lock.lock()
-            if cancelled || completed {
-                lock.unlock()
-                return
+            let callback: ((LocalSpeechError) -> Void)? = lock.withLock {
+                if cancelled || completed {
+                    return nil
+                }
+                completed = true
+                return onError
             }
-            completed = true
-            let callback = onError
-            lock.unlock()
             callback?(.recognitionFailed(error.localizedDescription))
         }
     }
