@@ -352,7 +352,7 @@ private func queryValues(_ url: URL, name: String) -> [String] {
 
     #expect(text == "Hello world!")
     let sends = fake.recordedSends
-    #expect(sends.count == 5)
+    #expect(sends.count == 3)
     #expect(sends[0] == .binary(audioFrame().bytes))
     #expect(sends[1] == .text("finalize"))
     #expect(sends[2] == .text("close"))
@@ -368,6 +368,7 @@ private func queryValues(_ url: URL, name: String) -> [String] {
         "receiveFrame",
         "receiveFrame",
         "receiveEnd",
+        "close",
     ])
 }
 
@@ -376,7 +377,7 @@ private func queryValues(_ url: URL, name: String) -> [String] {
     let client = CartesiaSTTClient(mode: .manual, apiKey: testKey, transport: fake)
     try await client.connect()
 
-    fake.enqueue(.text(#"{"type":"error","message":"rejected \(testKey)"}"#))
+    fake.enqueue(.text(#"{"type":"error","message":"rejected \#(testKey)"}"#))
 
     let error = await clientError { try await client.stopManual() }
     #expect(error == .transportError("rejected [redacted]"))
