@@ -1,4 +1,5 @@
 import Foundation
+import AVFAudio
 import WebbyVoice
 
 /// Audio capture owned by a dictation session.
@@ -18,7 +19,21 @@ protocol DictationRecognizing: AnyObject {
     var onError: ((LocalSpeechError) -> Void)? { get set }
     func capability() -> SpeechCapability
     func start(generation: Int) async -> Result<Void, LocalSpeechError>
+    @discardableResult
+    func append(_ buffer: AVAudioPCMBuffer) -> Bool
     func finish() async -> [SpeechSegment]
+    func cancel()
+}
+
+/// The app-wide dictation session, as used by `NotesController`.
+@MainActor
+protocol DictationControlling: AnyObject {
+    var state: DictationController.State { get }
+    var onText: ((String) -> Void)? { get set }
+    var onError: ((String) -> Void)? { get set }
+    var onStateChange: (@MainActor (DictationController.State) -> Void)? { get set }
+    func start() async
+    func stop() async
     func cancel()
 }
 
@@ -28,7 +43,7 @@ protocol DictationRecognizing: AnyObject {
 /// a session-token check so callbacks and results from a cancelled or failed
 /// session cannot mutate a later one.
 @MainActor
-final class DictationController {
+final class DictationController: DictationControlling {
     enum State: Equatable, Sendable {
         case idle
         case requestingPermission
@@ -41,14 +56,18 @@ final class DictationController {
 
     private let capture: any DictationCapturing
     private let recognizer: any DictationRecognizing
+    private let ingress: AudioIngress?
+    private let nextChunk: @MainActor () -> AudioIngress.Chunk?
+    private let hasAudioSource: Bool
     private let maxDuration: Duration
     private let sleep: @Sendable (Duration) async -> Void
 
     private(set) var state: State = .idle
     var isRecording: Bool { state == .recording }
 
-    var onText: (String) -> Void
+    var onText: ((String) -> Void)?
     var onError: ((String) -> Void)?
+    var onStateChange: (@MainActor (State) -> Void)?
 
     /// Invalidates callbacks and in-flight work. Incremented on start, cancel
     /// and terminal failures.
@@ -57,6 +76,7 @@ final class DictationController {
     /// when a new recognition session starts.
     private var generation = 0
     private var limitTask: Task<Void, Never>?
+    private var pumpTask: Task<Void, Never>?
     /// Final segments already delivered live through `onFinalText`, so a stop
     /// does not deliver them a second time when `finish()` returns all of them.
     private var deliveredSegmentCount = 0
@@ -64,19 +84,39 @@ final class DictationController {
     init(
         capture: any DictationCapturing,
         recognizer: any DictationRecognizing,
+        ingress: AudioIngress? = nil,
+        nextChunk: (@MainActor () -> AudioIngress.Chunk?)? = nil,
         maxDuration: Duration = .seconds(120),
         sleep: @escaping @Sendable (Duration) async -> Void = { duration in
             _ = try? await Task.sleep(for: duration)
         },
         onText: @escaping (String) -> Void = { _ in },
-        onError: ((String) -> Void)? = nil
+        onError: ((String) -> Void)? = nil,
+        onStateChange: (@MainActor (State) -> Void)? = nil
     ) {
         self.capture = capture
         self.recognizer = recognizer
+        self.ingress = ingress
+        if let nextChunk {
+            self.nextChunk = nextChunk
+            self.hasAudioSource = true
+        } else if let ingress {
+            self.nextChunk = { ingress.next() }
+            self.hasAudioSource = true
+        } else {
+            self.nextChunk = { nil }
+            self.hasAudioSource = false
+        }
         self.maxDuration = maxDuration
         self.sleep = sleep
         self.onText = onText
         self.onError = onError
+        self.onStateChange = onStateChange
+    }
+
+    private func setState(_ newState: State) {
+        state = newState
+        onStateChange?(newState)
     }
 
     /// Starts a dictation session from an idle or terminal state.
@@ -91,16 +131,17 @@ final class DictationController {
         token += 1
         let activeToken = token
         deliveredSegmentCount = 0
+        cancelPump()
         limitTask?.cancel()
         limitTask = nil
-        state = .requestingPermission
+        setState(.requestingPermission)
 
         switch recognizer.capability() {
         case .available:
             break
         case .unavailable(let error):
             guard token == activeToken, state == .requestingPermission else { return }
-            state = .unavailable(error)
+            setState(.unavailable(error))
             onError?(Self.message(for: error))
             return
         }
@@ -113,12 +154,12 @@ final class DictationController {
         case .success:
             break
         case .failure(let error):
-            state = Self.failureState(for: error)
+            setState(Self.failureState(for: error))
             onError?(Self.message(for: error))
             return
         }
 
-        state = .preparing
+        setState(.preparing)
         do {
             try capture.startCapture()
         } catch {
@@ -133,7 +174,7 @@ final class DictationController {
                 capture.stopCapture()
             }
             let message = String(describing: error)
-            state = .failed(message)
+            setState(.failed(message))
             onError?(message)
             return
         }
@@ -144,9 +185,10 @@ final class DictationController {
             return
         }
 
-        state = .recording
+        setState(.recording)
         bindCallbacks(for: activeToken)
         scheduleLimit(for: activeToken)
+        startPump(for: activeToken)
     }
 
     /// Stops recording, finalizes recognition, delivers any remaining final
@@ -157,9 +199,10 @@ final class DictationController {
 
         // Turn the hardware off before waiting for recognition to finalize.
         capture.stopCapture()
+        cancelPump()
         guard token == activeToken, state == .recording else { return }
 
-        state = .stopping
+        setState(.stopping)
         limitTask?.cancel()
         limitTask = nil
 
@@ -173,11 +216,11 @@ final class DictationController {
         let pending = segments.dropFirst(skip)
         for segment in pending {
             guard token == activeToken, state == .stopping else { return }
-            onText(segment.text)
+            onText?(segment.text)
         }
         guard token == activeToken, state == .stopping else { return }
         deliveredSegmentCount = 0
-        state = .idle
+        setState(.idle)
     }
 
     /// Cancels the current session and discards pending finalization. Text
@@ -185,7 +228,8 @@ final class DictationController {
     func cancel() {
         guard state != .idle else { return }
         token += 1
-        state = .idle
+        cancelPump()
+        setState(.idle)
         limitTask?.cancel()
         limitTask = nil
         if capture.isRunning {
@@ -201,7 +245,8 @@ final class DictationController {
     func handleFailure(_ error: LocalSpeechError) {
         guard state == .recording || state == .stopping else { return }
         token += 1
-        state = Self.failureState(for: error)
+        cancelPump()
+        setState(Self.failureState(for: error))
         limitTask?.cancel()
         limitTask = nil
         capture.stopCapture()
@@ -212,12 +257,87 @@ final class DictationController {
         onError?(Self.message(for: error))
     }
 
+    private func startPump(for activeToken: Int) {
+        guard hasAudioSource else { return }
+        pumpTask?.cancel()
+        pumpTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                guard self.token == activeToken, self.state == .recording else { return }
+                if let ingress = self.ingress, let failure = ingress.failure {
+                    self.handleFailure(.recognitionFailed("audio ingress: \(failure)"))
+                    return
+                }
+                guard let chunk = self.nextChunk() else {
+                    do {
+                        try await Task.sleep(for: .milliseconds(5))
+                    } catch {
+                        return
+                    }
+                    continue
+                }
+                guard !Task.isCancelled else { return }
+                guard self.token == activeToken, self.state == .recording else { return }
+                guard chunk.frames >= 0 else {
+                    self.handleFailure(.recognitionFailed("invalid audio chunk"))
+                    return
+                }
+                guard chunk.frames > 0 else { continue }
+                guard let buffer = Self.makeBuffer(from: chunk) else {
+                    self.handleFailure(.recognitionFailed("invalid audio chunk"))
+                    return
+                }
+                if !self.recognizer.append(buffer) {
+                    guard self.token == activeToken, self.state == .recording else { return }
+                    self.handleFailure(.recognitionFailed("recognizer rejected audio"))
+                    return
+                }
+            }
+        }
+    }
+
+    private func cancelPump() {
+        pumpTask?.cancel()
+        pumpTask = nil
+    }
+
+    private static func makeBuffer(from chunk: AudioIngress.Chunk) -> AVAudioPCMBuffer? {
+        guard chunk.sampleRate.isFinite,
+              chunk.sampleRate > 0,
+              !chunk.channels.isEmpty,
+              chunk.frames <= Int(UInt32.max),
+              chunk.channels.count <= Int(UInt32.max),
+              chunk.channels.allSatisfy({ $0.count >= chunk.frames }),
+              let format = AVAudioFormat(
+                  commonFormat: .pcmFormatFloat32,
+                  sampleRate: chunk.sampleRate,
+                  channels: AVAudioChannelCount(chunk.channels.count),
+                  interleaved: false
+              ),
+              let buffer = AVAudioPCMBuffer(
+                  pcmFormat: format,
+                  frameCapacity: AVAudioFrameCount(chunk.frames)
+              ),
+              let destination = buffer.floatChannelData
+        else { return nil }
+        buffer.frameLength = AVAudioFrameCount(chunk.frames)
+        for (channelIndex, samples) in chunk.channels.enumerated() {
+            let destinationChannel = destination[channelIndex]
+            samples.withUnsafeBufferPointer { source in
+                if let base = source.baseAddress {
+                    destinationChannel.update(from: base, count: chunk.frames)
+                }
+            }
+        }
+        return buffer
+    }
+
     private func bindCallbacks(for activeToken: Int) {
         recognizer.onFinalText = { [weak self] text in
             guard let self else { return }
             guard self.token == activeToken, self.state == .recording else { return }
             self.deliveredSegmentCount += 1
-            self.onText(text)
+            self.onText?(text)
         }
         recognizer.onError = { [weak self] error in
             guard let self else { return }
@@ -285,6 +405,11 @@ final class LocalSpeechRecognizerAdapter: DictationRecognizing {
 
     func start(generation: Int) async -> Result<Void, LocalSpeechError> {
         await speech.start(generation: generation)
+    }
+
+    @discardableResult
+    func append(_ buffer: AVAudioPCMBuffer) -> Bool {
+        speech.append(buffer)
     }
 
     func finish() async -> [SpeechSegment] {

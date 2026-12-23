@@ -1,4 +1,5 @@
 import Foundation
+internal import AVFAudio
 import Testing
 import WebbyVoice
 @testable import Webby
@@ -91,6 +92,11 @@ private final class FakeRecognizer: DictationRecognizing {
     func resumeStart(_ result: Result<Void, LocalSpeechError>, at index: Int = 0) {
         let continuation = startContinuations.remove(at: index)
         continuation.resume(returning: result)
+    }
+
+    @discardableResult
+    func append(_ buffer: AVAudioPCMBuffer) -> Bool {
+        true
     }
 
     func finish() async -> [SpeechSegment] {

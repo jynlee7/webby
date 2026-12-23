@@ -27,7 +27,7 @@ allowed_for() {
       # CoreServices: FSEvents watches the user skins folder for hot reload (plan.md §5.4.8).
       # Observation: @Observable models such as LibraryModel (its plugin ships with the CLT).
       # WebKit: the locked-down Compiled view, app-only and never used by WebbyCore.
-      printf '%s\n' "AppKit SwiftUI Foundation CoreGraphics CoreServices OSLog Carbon Observation UniformTypeIdentifiers WebbyCore WebbyVoice WebbySkinArchive WebKit"
+      printf '%s\n' "AppKit AVFAudio SwiftUI Foundation CoreGraphics CoreServices OSLog Carbon Observation UniformTypeIdentifiers WebbyCore WebbyVoice WebbySkinArchive WebKit"
       ;;
     WebbyVoice)
       # Voice capture and transcription depend only on Core (plan.md Step 12).
