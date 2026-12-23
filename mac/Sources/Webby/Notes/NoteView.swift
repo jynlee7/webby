@@ -2,6 +2,93 @@ import AppKit
 import SwiftUI
 import WebbyCore
 
+/// Visible state of the dictation controls.
+enum DictationUIState: Equatable, Sendable {
+    case idle
+    case recording
+    case stopping
+    case unavailable(String)
+    case failed(String)
+}
+
+/// Pure text insertion helpers for final dictation segments.
+enum DictationInsertion {
+    /// Appends a final segment at the current end of the text. Empty segments are
+    /// ignored; meaningful whitespace and newlines are preserved exactly.
+    static func append(_ segment: String, to text: String) -> String {
+        guard !segment.isEmpty else { return text }
+        return text + segment
+    }
+}
+
+/// Bounded queue of dictation segments received during marked-text composition.
+struct PendingDictationBuffer: Equatable {
+    static let capacity = 2_000
+    static let overflowMessage = "Dictation text was not added because the pending limit was reached."
+
+    private(set) var segments: [String] = []
+    private(set) var utf16Count = 0
+    private(set) var overflowMessage: String?
+
+    var isEmpty: Bool { segments.isEmpty }
+    var didOverflow: Bool { overflowMessage != nil }
+
+    /// Adds a segment in FIFO order. A segment that would exceed 2,000 UTF-16 units
+    /// is dropped whole and records the overflow message.
+    @discardableResult
+    mutating func append(_ segment: String) -> Bool {
+        guard !segment.isEmpty else { return true }
+        let length = segment.utf16.count
+        guard utf16Count + length <= Self.capacity else {
+            overflowMessage = Self.overflowMessage
+            return false
+        }
+        segments.append(segment)
+        utf16Count += length
+        return true
+    }
+
+    /// Removes and returns all pending segments in order.
+    mutating func flush() -> String {
+        let text = segments.joined()
+        segments.removeAll()
+        utf16Count = 0
+        overflowMessage = nil
+        return text
+    }
+
+    /// Drops all pending segments without inserting them.
+    mutating func discard() {
+        segments.removeAll()
+        utf16Count = 0
+        overflowMessage = nil
+    }
+}
+
+/// Pure editor decisions shared by the AppKit coordinator and tests.
+enum DictationEditorPolicy {
+    static func shouldCancelDictation(onEscape: Bool, state: DictationUIState) -> Bool {
+        guard onEscape else { return false }
+        switch state {
+        case .recording, .stopping:
+            return true
+        case .idle, .unavailable, .failed:
+            return false
+        }
+    }
+
+    static func shouldDeferInsertion(hasMarkedText: Bool) -> Bool {
+        hasMarkedText
+    }
+}
+
+@MainActor
+protocol DictationTextEditing: AnyObject {
+    func insertDictation(_ segment: String)
+    func flushPendingDictation()
+    func discardPendingDictation()
+}
+
 /// One note window's state. `text` is the draft: `NotesController` commits it to the
 /// store when the autosave fires, on blur and on Done, so the content revision goes up
 /// once per pause in typing rather than once per keystroke.
@@ -22,6 +109,15 @@ final class NoteModel {
     var selectedScope: Int?
     /// Re-attached after a Chrome restart by its page address and not yet confirmed.
     var restored = false
+    /// Whether the Dictate control is offered. False until dictation is wired in.
+    var dictationAvailable = false
+    var dictationState: DictationUIState = .idle
+    /// Visible feedback for unavailable, failed and pending-limit states.
+    var dictationStatusMessage: String?
+
+    /// The active editor receives final dictation segments through its normal
+    /// NSTextView change path; without one, the draft is appended directly.
+    @ObservationIgnored weak var dictationEditor: (any DictationTextEditing)?
 
     @ObservationIgnored var onTextChange: @MainActor () -> Void = {}
     @ObservationIgnored var onToggleCollapsed: @MainActor () -> Void = {}
@@ -34,6 +130,10 @@ final class NoteModel {
     @ObservationIgnored var onScope: @MainActor (NoteScope.Choice) -> Void = { _ in }
     @ObservationIgnored var onKeepRestored: @MainActor () -> Void = {}
     @ObservationIgnored var onMoveToClosedTabs: @MainActor () -> Void = {}
+    @ObservationIgnored var startDictation: @MainActor () -> Void = {}
+    @ObservationIgnored var stopDictation: @MainActor () -> Void = {}
+    @ObservationIgnored var cancelDictation: @MainActor () -> Void = {}
+    @ObservationIgnored var typeInstead: @MainActor () -> Void = {}
 
     init(id: UUID, text: String, collapsed: Bool, isEditable: Bool, themes: NoteThemes) {
         self.id = id
@@ -48,6 +148,40 @@ final class NoteModel {
     func setTextSilently(_ text: String) {
         guard self.text != text else { return }
         self.text = text
+    }
+
+    var isDictationActive: Bool {
+        switch dictationState {
+        case .recording, .stopping:
+            return true
+        case .idle, .unavailable, .failed:
+            return false
+        }
+    }
+
+    /// Delivers a final speech segment. The visible editor defers it during marked
+    /// text, then inserts it through the normal editing path so autosave, Library
+    /// sync and undo all run.
+    func insertDictation(_ segment: String) {
+        guard !segment.isEmpty else { return }
+        if let dictationEditor {
+            dictationEditor.insertDictation(segment)
+        } else {
+            text = DictationInsertion.append(segment, to: text)
+            onTextChange()
+        }
+    }
+
+    /// Stops dictation after flushing any deferred segments through the editor.
+    func stopDictationSession() {
+        dictationEditor?.flushPendingDictation()
+        stopDictation()
+    }
+
+    /// Cancels dictation and discards any deferred segments.
+    func cancelDictationSession() {
+        dictationEditor?.discardPendingDictation()
+        cancelDictation()
     }
 
     var title: String {
@@ -115,6 +249,9 @@ struct NoteView: View {
         VStack(spacing: 0) {
             controls
             if !model.collapsed {
+                if showsDictationControls {
+                    dictationControls
+                }
                 content
             }
         }
@@ -219,6 +356,76 @@ struct NoteView: View {
                 model.collapsed ? Color.clear : Color(theme.header.fill)
             }
         }
+    }
+
+    private var showsDictationControls: Bool {
+        guard model.isEditable else { return false }
+        switch model.dictationState {
+        case .idle:
+            return model.dictationAvailable || model.dictationStatusMessage != nil
+        case .recording, .stopping, .unavailable, .failed:
+            return true
+        }
+    }
+
+    private var dictationControls: some View {
+        HStack(spacing: 4) {
+            switch model.dictationState {
+            case .idle:
+                if let message = model.dictationStatusMessage {
+                    dictationStatusText(message)
+                }
+                if model.dictationAvailable {
+                    NoteIconButton(symbol: "mic", label: "Dictate", action: model.startDictation)
+                }
+            case .recording:
+                dictationStatusText("Listening…")
+                if let message = model.dictationStatusMessage {
+                    dictationStatusText(message)
+                }
+                Spacer(minLength: 4)
+                NoteIconButton(symbol: "stop.fill", label: "Stop dictation", action: { model.stopDictationSession() })
+                NoteIconButton(symbol: "xmark", label: "Cancel dictation", action: { model.cancelDictationSession() })
+            case .stopping:
+                dictationStatusText("Stopping…")
+                if let message = model.dictationStatusMessage {
+                    dictationStatusText(message)
+                }
+                Spacer(minLength: 4)
+                NoteIconButton(symbol: "stop.fill", label: "Stop dictation", action: { model.stopDictationSession() })
+                    .disabled(true)
+                NoteIconButton(symbol: "xmark", label: "Cancel dictation", action: { model.cancelDictationSession() })
+            case .unavailable(let message), .failed(let message):
+                dictationStatusText(model.dictationStatusMessage ?? message)
+                Spacer(minLength: 4)
+                Button("Type instead") {
+                    model.typeInstead()
+                    model.focusRequest += 1
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color(theme.icons.tint))
+                .accessibilityLabel("Type instead")
+            }
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 24)
+        .background {
+            if surface.image != nil {
+                Color(theme.textBacking(page: scheme == .dark ? .dark : .light))
+                    .allowsHitTesting(false)
+            } else {
+                Color.clear
+            }
+        }
+    }
+
+    private func dictationStatusText(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(Color(surface.text))
+            .lineLimit(1)
+            .truncationMode(.tail)
     }
 
     @ViewBuilder
@@ -375,6 +582,7 @@ struct NoteTextView: NSViewRepresentable {
     func makeNSView(context: NSViewRepresentableContext<Self>) -> NSScrollView {
         let textView = NoteTextEditor(frame: .zero)
         textView.delegate = context.coordinator
+        context.coordinator.textView = textView
         textView.isRichText = false
         textView.importsGraphics = false
         textView.allowsUndo = true
@@ -404,12 +612,26 @@ struct NoteTextView: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: NSViewRepresentableContext<Self>) {
         guard let textView = scrollView.documentView as? NoteTextEditor else { return }
-        context.coordinator.model = model
+        if context.coordinator.model !== model {
+            if context.coordinator.model.dictationEditor === context.coordinator {
+                context.coordinator.model.dictationEditor = nil
+            }
+            context.coordinator.model = model
+        }
+        context.coordinator.textView = textView
+        model.dictationEditor = context.coordinator
         if context.coordinator.theme != theme {
             context.coordinator.theme = theme
             Self.style(textView, theme: theme)
         }
         textView.onDone = { [weak model] in model?.onDone() }
+        textView.onEscape = { [weak model] in
+            guard let model,
+                  DictationEditorPolicy.shouldCancelDictation(onEscape: true, state: model.dictationState)
+            else { return false }
+            model.cancelDictationSession()
+            return true
+        }
         textView.isEditable = isEditable
         // Never replace text mid-composition, or an input method loses its marked text.
         if textView.string != text, !textView.hasMarkedText() {
@@ -441,18 +663,92 @@ struct NoteTextView: NSViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, NSTextViewDelegate {
+    final class Coordinator: NSObject, NSTextViewDelegate, DictationTextEditing {
         var model: NoteModel
         var focusRequest = 0
         var theme: ResolvedTheme?
+        weak var textView: NoteTextEditor?
+        private var pendingDictation = PendingDictationBuffer()
 
         init(model: NoteModel) {
             self.model = model
+            super.init()
+            model.dictationEditor = self
         }
 
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
             model.text = textView.string
+            model.onTextChange()
+            flushPendingIfCompositionEnded(in: textView)
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            flushPendingIfCompositionEnded(in: textView)
+        }
+
+        func insertDictation(_ segment: String) {
+            guard !segment.isEmpty else { return }
+            guard let textView else {
+                appendToModel(segment)
+                return
+            }
+            if DictationEditorPolicy.shouldDeferInsertion(hasMarkedText: textView.hasMarkedText()) {
+                pendingDictation.append(segment)
+                if let message = pendingDictation.overflowMessage {
+                    model.dictationStatusMessage = message
+                }
+                return
+            }
+            commitDictationText(segment, into: textView)
+        }
+
+        func flushPendingDictation() {
+            guard !pendingDictation.isEmpty else { return }
+            if let textView {
+                flushPendingIfCompositionEnded(in: textView)
+            } else {
+                let overflow = pendingDictation.overflowMessage
+                let text = pendingDictation.flush()
+                if let overflow {
+                    model.dictationStatusMessage = overflow
+                }
+                appendToModel(text)
+            }
+        }
+
+        func discardPendingDictation() {
+            pendingDictation.discard()
+        }
+
+        private func flushPendingIfCompositionEnded(in textView: NSTextView) {
+            guard !pendingDictation.isEmpty, !textView.hasMarkedText() else { return }
+            let overflow = pendingDictation.overflowMessage
+            let text = pendingDictation.flush()
+            if let overflow {
+                model.dictationStatusMessage = overflow
+            }
+            guard !text.isEmpty else { return }
+            commitDictationText(text, into: textView)
+        }
+
+        private func commitDictationText(_ segment: String, into textView: NSTextView) {
+            guard !segment.isEmpty else { return }
+            let end = NSRange(location: (textView.string as NSString).length, length: 0)
+            // The standard editing path registers undo and posts NSTextDidChange,
+            // so autosave and Library sync run as for typing. AppKit places the
+            // selection after the inserted text at the end range.
+            textView.insertText(segment, replacementRange: end)
+            if model.text != textView.string {
+                model.text = textView.string
+                model.onTextChange()
+            }
+        }
+
+        private func appendToModel(_ segment: String) {
+            guard !segment.isEmpty else { return }
+            model.text = DictationInsertion.append(segment, to: model.text)
             model.onTextChange()
         }
     }
@@ -460,6 +756,7 @@ struct NoteTextView: NSViewRepresentable {
 
 final class NoteTextEditor: NSTextView {
     var onDone: (@MainActor () -> Void)?
+    var onEscape: (@MainActor () -> Bool)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard event.type == .keyDown, window?.firstResponder === self else {
@@ -486,8 +783,10 @@ final class NoteTextEditor: NSTextView {
         return true
     }
 
-    /// Esc.
+    /// Esc cancels an active dictation session; otherwise it keeps the existing
+    /// Done/stop-editing behavior.
     override func cancelOperation(_ sender: Any?) {
+        if onEscape?() == true { return }
         onDone?()
     }
 
