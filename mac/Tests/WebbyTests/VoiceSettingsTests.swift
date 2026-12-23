@@ -211,7 +211,7 @@ struct VoiceSettingsTests {
         await model.saveKey()
 
         #expect(storage.accounts == ["cartesia": "existing-cartesia-key"])
-        #expect(storage.writeCalls == 0)
+        #expect(storage.writeCalls == 1) // Only the setup write; the rejected key is not stored.
         #expect(model.hasKey)
         #expect(model.keyDraft == "rejected-key")
         #expect(model.isValidating == false)
