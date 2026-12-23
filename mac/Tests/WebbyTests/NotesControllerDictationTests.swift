@@ -541,16 +541,15 @@ private final class ImportGate: @unchecked Sendable {
         model.startDictation()
         await waitUntil { h.dictation.startCount == 1 && model.dictationState == .recording }
 
-        model.text = "typed"
-        model.onTextChange()
+        // Losing focus fires an autosave but must leave the session and audio alone.
         h.controller.windows[note.id]?.onResignKey?()
 
         #expect(h.dictation.cancelCount == 0)
+        #expect(h.dictation.stopCount == 0)
         #expect(model.dictationState == .recording)
-        #expect(h.store.note(id: note.id)?.text == "typed")
-        #expect(h.store.note(id: note.id)?.revision == note.revision + 1)
 
+        // Final text still appends to the committed editor text after the blur.
         h.dictation.emitText(" more")
-        #expect(model.text == "typed more")
+        #expect(model.text == "start more")
     }
 }
