@@ -50,25 +50,31 @@ private final class FakeDictationEditor: DictationTextEditing {
         #expect(buffer.isEmpty)
         #expect(buffer.utf16Count == 0)
 
-        #expect(buffer.append("First"))
-        #expect(buffer.append(" second"))
-        #expect(buffer.append("  third\n"))
+        let first = buffer.append("First")
+        let second = buffer.append(" second")
+        let third = buffer.append("  third\n")
+        #expect(first)
+        #expect(second)
+        #expect(third)
         #expect(buffer.segments == ["First", " second", "  third\n"])
         #expect(buffer.utf16Count == "First second  third\n".utf16.count)
         #expect(!buffer.didOverflow)
         #expect(buffer.overflowMessage == nil)
 
-        #expect(buffer.flush() == "First second  third\n")
+        let flushed = buffer.flush()
+        #expect(flushed == "First second  third\n")
         #expect(buffer.isEmpty)
         #expect(buffer.utf16Count == 0)
     }
 
     @Test func pendingIgnoresEmptySegments() {
         var buffer = PendingDictationBuffer()
-        #expect(buffer.append(""))
+        let accepted = buffer.append("")
+        #expect(accepted)
         #expect(buffer.isEmpty)
         #expect(buffer.utf16Count == 0)
-        #expect(buffer.flush() == "")
+        let flushed = buffer.flush()
+        #expect(flushed == "")
     }
 
     @Test func pendingLimitCountsUTF16UnitsIncludingEmoji() {
@@ -77,54 +83,66 @@ private final class FakeDictationEditor: DictationTextEditing {
         #expect(emoji.utf16.count == 2)
 
         for _ in 0..<1_000 {
-            #expect(buffer.append(emoji))
+            let accepted = buffer.append(emoji)
+            #expect(accepted)
         }
         #expect(buffer.utf16Count == PendingDictationBuffer.capacity)
         #expect(buffer.utf16Count == 2_000)
         #expect(!buffer.didOverflow)
 
-        #expect(!buffer.append("x"))
+        let overflowed = buffer.append("x")
+        #expect(!overflowed)
         #expect(buffer.utf16Count == 2_000)
         #expect(buffer.segments.count == 1_000)
         #expect(buffer.didOverflow)
         #expect(buffer.overflowMessage == PendingDictationBuffer.overflowMessage)
-        #expect(buffer.flush() == String(repeating: emoji, count: 1_000))
+        let flushed = buffer.flush()
+        #expect(flushed == String(repeating: emoji, count: 1_000))
     }
 
     @Test func pendingDropsWholeSegmentThatWouldExceedLimit() {
         var buffer = PendingDictationBuffer()
         let emoji = "😀"
         for _ in 0..<999 {
-            #expect(buffer.append(emoji))
+            let accepted = buffer.append(emoji)
+            #expect(accepted)
         }
         #expect(buffer.utf16Count == 1_998)
 
         // 3 UTF-16 units would make 2,001, so the whole segment is dropped.
-        #expect(!buffer.append("😀a"))
+        let overflowed = buffer.append("😀a")
+        #expect(!overflowed)
         #expect(buffer.utf16Count == 1_998)
         #expect(buffer.segments.allSatisfy { $0 == emoji })
         #expect(buffer.overflowMessage == PendingDictationBuffer.overflowMessage)
 
         // A segment that still fits is accepted without disturbing existing order.
-        #expect(buffer.append("ab"))
+        let fits = buffer.append("ab")
+        #expect(fits)
         #expect(buffer.utf16Count == 2_000)
-        #expect(buffer.flush() == String(repeating: emoji, count: 999) + "ab")
+        let flushed = buffer.flush()
+        #expect(flushed == String(repeating: emoji, count: 999) + "ab")
     }
 
     @Test func pendingOverflowPreservesAcceptedSegmentsAndSetsVisibleMessage() {
         var buffer = PendingDictationBuffer()
-        #expect(buffer.append("keep"))
-        #expect(!buffer.append(String(repeating: "x", count: PendingDictationBuffer.capacity)))
+        let kept = buffer.append("keep")
+        #expect(kept)
+        let tooBig = buffer.append(String(repeating: "x", count: PendingDictationBuffer.capacity))
+        #expect(!tooBig)
         #expect(buffer.overflowMessage == PendingDictationBuffer.overflowMessage)
         #expect(buffer.segments == ["keep"])
         #expect(buffer.utf16Count == 4)
-        #expect(buffer.flush() == "keep")
+        let flushed = buffer.flush()
+        #expect(flushed == "keep")
     }
 
     @Test func pendingDiscardDropsSegmentsAndOverflowState() {
         var buffer = PendingDictationBuffer()
-        #expect(buffer.append("keep"))
-        #expect(!buffer.append(String(repeating: "x", count: PendingDictationBuffer.capacity)))
+        let kept = buffer.append("keep")
+        #expect(kept)
+        let tooBig = buffer.append(String(repeating: "x", count: PendingDictationBuffer.capacity))
+        #expect(!tooBig)
         #expect(buffer.didOverflow)
 
         buffer.discard()
@@ -132,7 +150,8 @@ private final class FakeDictationEditor: DictationTextEditing {
         #expect(buffer.utf16Count == 0)
         #expect(buffer.overflowMessage == nil)
         #expect(!buffer.didOverflow)
-        #expect(buffer.flush() == "")
+        let flushed = buffer.flush()
+        #expect(flushed == "")
     }
 
     // MARK: Model state and injection points
