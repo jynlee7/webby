@@ -21,7 +21,7 @@ for key in NSMicrophoneUsageDescription NSSpeechRecognitionUsageDescription; do
   [[ -n "${value//[[:space:]]/}" ]] || fail "$key must be a non-empty string in Info.plist"
 done
 
-audio_input="$(plutil -extract com.apple.security.device.audio-input raw -o - "$entitlements" 2> /dev/null || true)"
+audio_input="$(/usr/libexec/PlistBuddy -c "Print :com.apple.security.device.audio-input" "$entitlements" 2> /dev/null || true)"
 [[ "$audio_input" == "true" ]] || fail "Webby.entitlements must set com.apple.security.device.audio-input to true"
 
 # The app is signed with Webby.entitlements; the nested bridge is signed without it.
