@@ -347,7 +347,7 @@ private final class ImportGate: @unchecked Sendable {
         let hiddenModel = try #require(h.controller.windows[hiddenNote.id]?.model)
         hiddenModel.startDictation()
         await waitUntil { h.dictation.startCount == 1 && hiddenModel.dictationState == .recording }
-        hiddenModel.onHide?()
+        hiddenModel.onHide()
         #expect(h.dictation.cancelCount == 1)
         #expect(hiddenModel.dictationState == .idle)
         #expect(h.store.note(id: hiddenNote.id)?.hidden == true)
@@ -355,7 +355,7 @@ private final class ImportGate: @unchecked Sendable {
         let trashedModel = try #require(h.controller.windows[trashedNote.id]?.model)
         trashedModel.startDictation()
         await waitUntil { h.dictation.startCount == 2 && trashedModel.dictationState == .recording }
-        trashedModel.onTrash?()
+        trashedModel.onTrash()
         #expect(h.dictation.cancelCount == 2)
         #expect(trashedModel.dictationState == .idle)
         #expect(h.store.note(id: trashedNote.id)?.trashedAt != nil)
