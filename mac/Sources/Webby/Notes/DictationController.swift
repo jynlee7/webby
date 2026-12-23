@@ -89,9 +89,7 @@ final class DictationController {
         }
 
         token += 1
-        generation += 1
         let activeToken = token
-        let activeGeneration = generation
         deliveredSegmentCount = 0
         limitTask?.cancel()
         limitTask = nil
@@ -107,6 +105,8 @@ final class DictationController {
             return
         }
 
+        generation += 1
+        let activeGeneration = generation
         let startResult = await recognizer.start(generation: activeGeneration)
         guard token == activeToken, state == .requestingPermission else { return }
         switch startResult {
