@@ -256,6 +256,7 @@ private func fillFloatChannels(_ buffer: AVAudioPCMBuffer, base: Float = 0) thro
 
     #expect(ingress.failure == nil)
     let valid = try makeBuffer(channels: 1, frames: 2)
+    try fillFloatChannels(valid, base: 0)
     #expect(ingress.publish(valid))
     #expect(ingress.next()?.channels == [[0, 1]])
 }

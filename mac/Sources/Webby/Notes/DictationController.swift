@@ -204,7 +204,6 @@ final class DictationController: DictationControlling {
         let pump = pumpTask
         pumpTask = nil
         pump?.cancel()
-        _ = await pump?.value
         guard token == activeToken, state == .recording else { return }
 
         setState(.stopping)
