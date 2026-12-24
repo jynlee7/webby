@@ -83,9 +83,17 @@ final class DictationController: DictationControlling {
     /// Alias used by views that show the retry affordance.
     var retryAvailable: Bool { canRetryLocal }
 
+    private enum ActiveBackend {
+        case local
+        case cartesia
+    }
+
     /// Invalidates callbacks and in-flight work. Incremented on start, cancel
     /// and terminal failures.
     private var token = 0
+    /// Backend actually started for the current session. Reset whenever the
+    /// session finishes, cancels, fails, deinitializes or starts anew.
+    private var activeBackend: ActiveBackend?
     /// The recognition generation passed to the recognizer. Incremented only
     /// when a new recognition session starts.
     private var generation = 0
@@ -144,6 +152,7 @@ final class DictationController: DictationControlling {
 
     deinit {
         MainActor.assumeIsolated {
+            self.activeBackend = nil
             self.cartesia?.cancelImmediately()
         }
     }
@@ -164,6 +173,7 @@ final class DictationController: DictationControlling {
 
         token += 1
         let activeToken = token
+        activeBackend = nil
         deliveredSegmentCount = 0
         cancelPump()
         limitTask?.cancel()
@@ -228,6 +238,7 @@ final class DictationController: DictationControlling {
             return
         }
 
+        activeBackend = .local
         setState(.recording)
         bindCallbacks(for: activeToken)
         scheduleLimit(for: activeToken)
@@ -246,10 +257,8 @@ final class DictationController: DictationControlling {
         guard token == activeToken, state == .requestingPermission else { return }
         switch outcome {
         case .consentRequired:
-            token += 1
             onRequiresConsent?()
-            onError?("Cartesia dictation needs consent before recording.")
-            setState(.idle)
+            await startLocal(activeToken: activeToken)
             return
         case .fallback:
             await startLocal(activeToken: activeToken)
@@ -276,6 +285,7 @@ final class DictationController: DictationControlling {
             if capture.isRunning {
                 capture.stopCapture()
             }
+            activeBackend = nil
             let message = String(describing: error)
             await cartesia.cancel()
             guard token == activeToken else { return }
@@ -290,6 +300,7 @@ final class DictationController: DictationControlling {
             return
         }
 
+        activeBackend = .cartesia
         setState(.recording)
         scheduleLimit(for: activeToken)
         startCartesiaPump(for: activeToken, cartesia: cartesia)
@@ -299,10 +310,17 @@ final class DictationController: DictationControlling {
     /// segments in order, and returns to idle.
     func stop() async {
         guard state == .recording else { return }
-        if let cartesia {
+        switch activeBackend {
+        case .cartesia:
+            guard let cartesia else { return }
             await stopCartesia(cartesia)
-            return
+        case .local, nil:
+            await stopLocal()
         }
+    }
+
+    private func stopLocal() async {
+        guard activeBackend == .local else { return }
         let activeToken = token
 
         // Turn the hardware off before draining the ingress and waiting for
@@ -347,6 +365,7 @@ final class DictationController: DictationControlling {
         }
         guard token == activeToken, state == .stopping else { return }
         deliveredSegmentCount = 0
+        activeBackend = nil
         setState(.idle)
     }
 
@@ -354,6 +373,9 @@ final class DictationController: DictationControlling {
     /// already delivered through `onText` stays with the caller.
     func cancel() {
         guard state != .idle else { return }
+        let previousState = state
+        let backend = activeBackend
+        activeBackend = nil
         token += 1
         cancelPump()
         ingress?.removeAll()
@@ -371,8 +393,15 @@ final class DictationController: DictationControlling {
         cartesiaConverterSampleRate = nil
         cartesiaConverterChannels = nil
         if let cartesia {
-            onRetryStateChange?(false)
-            cartesia.cancelImmediately()
+            let needsCartesiaCleanup = backend == .cartesia
+                || cartesia.failureMessage != nil
+                || previousState == .requestingPermission
+                || previousState == .preparing
+                || previousState == .stopping
+            if needsCartesiaCleanup {
+                onRetryStateChange?(false)
+                cartesia.cancelImmediately()
+            }
         }
     }
 
@@ -387,6 +416,7 @@ final class DictationController: DictationControlling {
     func handleFailure(_ error: LocalSpeechError) {
         guard state == .recording || state == .stopping else { return }
         token += 1
+        activeBackend = nil
         cancelPump()
         ingress?.removeAll()
         setState(Self.failureState(for: error))
@@ -401,6 +431,7 @@ final class DictationController: DictationControlling {
     }
 
     private func stopCartesia(_ cartesia: CartesiaDictationSession) async {
+        guard activeBackend == .cartesia else { return }
         let activeToken = token
 
         capture.stopCapture()
@@ -427,6 +458,7 @@ final class DictationController: DictationControlling {
                     return
                 case .sessionFailed(let message):
                     guard token == activeToken, state == .stopping else { return }
+                    activeBackend = nil
                     setState(.failed(message))
                     onError?(message)
                     onRetryStateChange?(cartesia.canRetry)
@@ -434,6 +466,7 @@ final class DictationController: DictationControlling {
                 case .localFailure(let message):
                     await cartesia.cancel()
                     guard token == activeToken, state == .stopping else { return }
+                    activeBackend = nil
                     setState(.failed(message))
                     onError?(message)
                     onRetryStateChange?(false)
@@ -449,10 +482,12 @@ final class DictationController: DictationControlling {
 
         switch result {
         case .success:
+            activeBackend = nil
             onRetryStateChange?(false)
             deliveredSegmentCount = 0
             setState(.idle)
         case let .failure(message, _, canRetry):
+            activeBackend = nil
             onRetryStateChange?(canRetry)
             setState(.failed(message))
             onError?(message)
@@ -488,6 +523,7 @@ final class DictationController: DictationControlling {
     ) {
         guard token == activeToken, state == .recording else { return }
         token += 1
+        activeBackend = nil
         cancelPump()
         ingress?.removeAll()
         limitTask?.cancel()
@@ -518,7 +554,9 @@ final class DictationController: DictationControlling {
         activeToken: Int,
         expectedState: State
     ) async -> CartesiaChunkResult {
-        guard token == activeToken, state == expectedState else {
+        guard token == activeToken, state == expectedState,
+              activeBackend == .cartesia
+        else {
             return .stale
         }
         guard chunk.frames >= 0 else {
@@ -537,11 +575,15 @@ final class DictationController: DictationControlling {
             return .localFailure(String(describing: error))
         }
         for frame in frames {
-            guard token == activeToken, state == expectedState else {
+            guard token == activeToken, state == expectedState,
+                  activeBackend == .cartesia
+            else {
                 return .stale
             }
             let sent = await cartesia.send(frame)
-            guard token == activeToken, state == expectedState else {
+            guard token == activeToken, state == expectedState,
+                  activeBackend == .cartesia
+            else {
                 return .stale
             }
             if !sent {
@@ -582,7 +624,10 @@ final class DictationController: DictationControlling {
         pumpTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                guard self.token == activeToken, self.state == .recording else { return }
+                guard self.token == activeToken,
+                      self.state == .recording,
+                      self.activeBackend == .cartesia
+                else { return }
                 if let ingress = self.ingress, let failure = ingress.failure {
                     await cartesia.cancel()
                     guard self.token == activeToken, self.state == .recording else { return }
@@ -639,6 +684,7 @@ final class DictationController: DictationControlling {
     /// recognition without a network retry or duplicate committed text.
     func retryWithLocal() async {
         guard case .failed = state, let cartesia else { return }
+        activeBackend = nil
 
         let capability = recognizer.capability()
         if case .unavailable(let error) = capability {
@@ -698,6 +744,7 @@ final class DictationController: DictationControlling {
             self.handleFailure(error)
         }
 
+        activeBackend = .local
         setState(.recording)
         for frame in frames {
             guard token == activeToken, state == .recording else { return }
@@ -725,6 +772,7 @@ final class DictationController: DictationControlling {
         }
         guard token == activeToken, state == .stopping else { return }
         deliveredSegmentCount = 0
+        activeBackend = nil
         setState(.idle)
     }
 
@@ -809,7 +857,9 @@ final class DictationController: DictationControlling {
         activeToken: Int,
         expectedState: State
     ) -> ChunkResult {
-        guard token == activeToken, state == expectedState else {
+        guard token == activeToken, state == expectedState,
+              activeBackend == .local
+        else {
             return .stale
         }
         guard chunk.frames >= 0 else {
@@ -839,7 +889,10 @@ final class DictationController: DictationControlling {
         pumpTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                guard self.token == activeToken, self.state == .recording else { return }
+                guard self.token == activeToken,
+                      self.state == .recording,
+                      self.activeBackend == .local
+                else { return }
                 if let ingress = self.ingress, let failure = ingress.failure {
                     self.handleFailure(.recognitionFailed("audio ingress: \(failure)"))
                     return

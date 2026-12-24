@@ -269,6 +269,16 @@ final class NotesController {
             await dictation.stop()
             guard let self else { return }
             guard self.dictationTargetID == id else { return }
+            if case let .failed(message) = dictation.state {
+                if let model = self.dictationTargetModel {
+                    let retryable = dictation as? any RetryableDictationControlling
+                    model.dictationState = .failed(message)
+                    model.dictationStatusMessage = message
+                    model.dictationCanRetry = retryable?.canRetryLocal ?? model.dictationCanRetry
+                    model.dictationShowsCartesiaNotice = false
+                }
+                return
+            }
             if let model = self.dictationTargetModel {
                 model.dictationState = .idle
                 model.dictationStatusMessage = nil

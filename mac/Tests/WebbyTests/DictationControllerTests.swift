@@ -984,7 +984,7 @@ private final class Harness {
         #expect(ingress.pendingCount == 0)
     }
 
-    @Test func cartesiaConsentRequiredBlocksCaptureLocalAndSend() async {
+    @Test func cartesiaConsentRequiredOffersSheetAndStartsLocalRecognition() async {
         let client = ControllerFakeClient()
         let probe = ControllerProbe()
         let session = makeControllerCartesiaSession(
@@ -996,16 +996,75 @@ private final class Harness {
 
         await h.controller.start()
 
-        #expect(h.controller.state == .idle)
-        #expect(h.capture.startCount == 0)
-        #expect(h.recognizer.capabilityCount == 0)
-        #expect(h.recognizer.generations.isEmpty)
+        #expect(h.controller.state == .recording)
+        #expect(h.capture.startCount == 1)
+        #expect(h.recognizer.generations == [1])
         #expect(h.output.consentRequests == 1)
-        #expect(h.output.errors.count == 1)
-        #expect(probe.keyReads == 0)
+        #expect(h.output.errors.isEmpty)
+        #expect(probe.keyReads == 1)
         #expect(probe.factoryCalls == 0)
         #expect(client.connectCalls == 0)
         #expect(client.sentFrames.isEmpty)
+
+        h.recognizer.finishSegments = [
+            SpeechSegment(generation: 1, text: "local after decline")
+        ]
+        await h.controller.stop()
+
+        #expect(h.controller.state == .idle)
+        #expect(h.recognizer.finishCount == 1)
+        #expect(h.output.texts == ["local after decline"])
+        #expect(client.stopCalls == 0)
+        #expect(client.sentFrames.isEmpty)
+        #expect(client.closeCalls == 0)
+    }
+
+    @Test func cartesiaFallbackStopsLocalRecognizerWithoutTouchingCartesia() async throws {
+        let scenarios: [(Result<CredentialValue?, Error>, Error?)] = [
+            (.success(nil), nil),
+            (
+                .success(CredentialValue(secret: "test-key")),
+                STTClientError.transportError("HTTP 401")
+            ),
+        ]
+
+        for (key, connectError) in scenarios {
+            let ingress = try AudioIngress(
+                configuration: .init(slots: 8, maxFrames: 8_192, maxChannels: 1)
+            )
+            let client = ControllerFakeClient()
+            client.connectError = connectError
+            let session = makeControllerCartesiaSession(client: client, key: key)
+            let h = Harness(ingress: ingress, cartesia: session)
+
+            await h.controller.start()
+            #expect(h.controller.state == .recording)
+            #expect(h.recognizer.generations == [1])
+            #expect(h.capture.startCount == 1)
+
+            let buffer = try makeTestBuffer(sampleRate: 16_000, frames: 1_600, base: 0.1)
+            #expect(ingress.publish(buffer))
+            await waitUntilEventually { h.recognizer.appendedValues.count == 1 }
+            #expect(h.recognizer.appendedValues.count == 1)
+            #expect(client.sentFrames.isEmpty)
+
+            h.recognizer.finishSegments = [
+                SpeechSegment(generation: 1, text: "local transcript")
+            ]
+            await h.controller.stop()
+
+            #expect(h.controller.state == .idle)
+            #expect(h.capture.stopCount == 1)
+            #expect(h.recognizer.finishCount == 1)
+            #expect(h.output.texts == ["local transcript"])
+            #expect(client.stopCalls == 0)
+            #expect(client.sentFrames.isEmpty)
+            if connectError == nil {
+                #expect(client.closeCalls == 0)
+            } else {
+                #expect(client.closeCalls == 1)
+            }
+        }
     }
 
     @Test func cartesiaFallbackContinuesWithLocalRecognition() async {

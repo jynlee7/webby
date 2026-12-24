@@ -1,4 +1,5 @@
 import Foundation
+internal import AVFAudio
 import Testing
 @testable import Webby
 import WebbyCore
@@ -39,6 +40,8 @@ private final class FakeDictationController: DictationControlling, RetryableDict
     var stopCount = 0
     var cancelCount = 0
     var emitsRecording = true
+    var stopState: DictationController.State?
+    var stopCanRetry = false
     var canRetryLocal = false
     var retryWithLocalCount = 0
     var dismissRetryCount = 0
@@ -53,6 +56,17 @@ private final class FakeDictationController: DictationControlling, RetryableDict
 
     func stop() async {
         stopCount += 1
+        guard let stopState else { return }
+        state = stopState
+        switch stopState {
+        case let .failed(message):
+            canRetryLocal = stopCanRetry
+            onStateChange?(stopState)
+            onError?(message)
+        default:
+            canRetryLocal = false
+            onStateChange?(stopState)
+        }
     }
 
     func cancel() {
@@ -103,17 +117,59 @@ private final class ConsentCapture: DictationCapturing {
 private final class UnusedCartesiaClient: CartesiaSTTConnecting, @unchecked Sendable {
     private let lock = NSLock()
     private var _connectCalls = 0
+    private var _closeCalls = 0
+    private var _stopCalls = 0
+    private var _sendCalls = 0
 
     var connectCalls: Int { lock.withLock { _connectCalls } }
+    var closeCalls: Int { lock.withLock { _closeCalls } }
+    var stopCalls: Int { lock.withLock { _stopCalls } }
+    var sendCalls: Int { lock.withLock { _sendCalls } }
 
     func connect() async throws {
         lock.withLock { _connectCalls += 1 }
     }
 
-    func sendAudio(_ frame: PCMFrame) async throws {}
+    func sendAudio(_ frame: PCMFrame) async throws {
+        lock.withLock { _sendCalls += 1 }
+    }
+
     func nextEvent() async throws -> STTEvent? { nil }
-    func stopManual() async throws -> String { "" }
-    func close() async {}
+
+    func stopManual() async throws -> String {
+        lock.withLock { _stopCalls += 1 }
+        return ""
+    }
+
+    func close() async {
+        lock.withLock { _closeCalls += 1 }
+    }
+}
+
+@MainActor
+private final class ConsentLocalRecognizer: DictationRecognizing {
+    var onFinalText: ((String) -> Void)?
+    var onError: ((LocalSpeechError) -> Void)?
+    var appendedCount = 0
+    var cancelCount = 0
+    var finishSegments: [SpeechSegment] = []
+
+    func capability() -> SpeechCapability { .available }
+    func start(generation: Int) async -> Result<Void, LocalSpeechError> { .success(()) }
+
+    @discardableResult
+    func append(_ buffer: AVAudioPCMBuffer) -> Bool {
+        appendedCount += 1
+        return true
+    }
+
+    func finish() async -> [SpeechSegment] {
+        finishSegments
+    }
+
+    func cancel() {
+        cancelCount += 1
+    }
 }
 
 @MainActor
@@ -741,7 +797,7 @@ private final class ImportGate: @unchecked Sendable {
         #expect(h.controller.dictationTargetNote == nil)
     }
 
-    @Test func consentRequiredBlocksCaptureAndOffersSheetWithoutConnecting() async throws {
+    @Test func consentRequiredOffersSheetAndStartsLocalWithoutConnectingCartesia() async throws {
         let client = UnusedCartesiaClient()
         let probe = ConsentProbe()
         let session = CartesiaDictationSession(
@@ -760,9 +816,10 @@ private final class ImportGate: @unchecked Sendable {
             }
         )
         let capture = ConsentCapture()
+        let recognizer = ConsentLocalRecognizer()
         let controller = DictationController(
             capture: capture,
-            recognizer: LocalSpeechRecognizerAdapter(speech: LocalSpeech()),
+            recognizer: recognizer,
             onText: { probe.texts.append($0) },
             onError: { probe.errors.append($0) },
             cartesia: session,
@@ -771,15 +828,95 @@ private final class ImportGate: @unchecked Sendable {
 
         await controller.start()
 
-        #expect(controller.state == .idle)
+        #expect(controller.state == .recording)
         #expect(probe.consentRequests == 1)
-        #expect(probe.keyReads == 0)
+        #expect(probe.keyReads == 1)
         #expect(probe.keytermsCalls == 0)
         #expect(probe.factoryCalls == 0)
         #expect(client.connectCalls == 0)
-        #expect(capture.startCount == 0)
-        #expect(probe.texts.isEmpty)
+        #expect(client.sendCalls == 0)
+        #expect(capture.startCount == 1)
+        #expect(recognizer.appendedCount == 0)
+        #expect(probe.errors.isEmpty)
+
+        recognizer.finishSegments = [SpeechSegment(generation: 1, text: "local")]
+        await controller.stop()
+
+        #expect(controller.state == .idle)
+        #expect(capture.stopCount == 1)
+        #expect(probe.texts == ["local"])
+        #expect(client.stopCalls == 0)
+        #expect(client.sendCalls == 0)
+        #expect(client.closeCalls == 0)
     }
+
+    @Test func failedCartesiaStopRetainsRetryStateAndTargetUntilResolved() async throws {
+        let note = makeNote(text: "start")
+        let h = try makeHarness(notes: [note])
+        defer { h.close() }
+        h.controller.layout()
+        let model = try #require(h.controller.windows[note.id]?.model)
+        h.controller.dictationIsUsingCartesia = { true }
+
+        model.startDictation()
+        await waitUntil { h.dictation.startCount == 1 && model.dictationState == .recording }
+        h.dictation.stopState = .failed("connection lost")
+        h.dictation.stopCanRetry = true
+        model.stopDictation()
+        await waitUntil {
+            h.dictation.stopCount == 1 && model.dictationState == .failed("connection lost")
+        }
+
+        #expect(model.dictationState == .failed("connection lost"))
+        #expect(model.dictationStatusMessage == "connection lost")
+        #expect(model.dictationCanRetry)
+        #expect(!model.dictationShowsCartesiaNotice)
+        #expect(h.controller.dictationTargetNote?.id == note.id)
+
+        model.retryDictation()
+        await waitUntil { h.dictation.retryWithLocalCount == 1 }
+        #expect(h.dictation.retryWithLocalCount == 1)
+        #expect(!model.dictationCanRetry)
+
+        // A successful retry ends in idle and releases the retained target.
+        h.dictation.emitState(.idle)
+        #expect(model.dictationState == .idle)
+        #expect(h.controller.dictationTargetNote == nil)
+
+        // A later failed stop keeps the target for dismiss/type instead.
+        h.dictation.stopState = nil
+        model.startDictation()
+        await waitUntil { h.dictation.startCount == 2 && model.dictationState == .recording }
+        h.dictation.stopState = .failed("again")
+        h.dictation.stopCanRetry = true
+        model.stopDictation()
+        await waitUntil { h.dictation.stopCount == 2 && model.dictationState == .failed("again") }
+        #expect(model.dictationCanRetry)
+        #expect(h.controller.dictationTargetNote?.id == note.id)
+
+        let dismissBefore = h.dictation.dismissRetryCount
+        model.dismissRetry()
+        #expect(h.dictation.dismissRetryCount == dismissBefore + 1)
+        #expect(!model.dictationCanRetry)
+        #expect(h.controller.dictationTargetNote?.id == note.id)
+
+        // Cancel still clears the failed target and retry state.
+        h.dictation.stopState = nil
+        model.startDictation()
+        await waitUntil { h.dictation.startCount == 3 && model.dictationState == .recording }
+        h.dictation.stopState = .failed("third")
+        h.dictation.stopCanRetry = true
+        model.stopDictation()
+        await waitUntil { h.dictation.stopCount == 3 && model.dictationState == .failed("third") }
+        #expect(model.dictationCanRetry)
+
+        model.cancelDictation()
+        #expect(h.dictation.cancelCount >= 1)
+        #expect(model.dictationState == .idle)
+        #expect(!model.dictationCanRetry)
+        #expect(h.controller.dictationTargetNote == nil)
+    }
+
 
     @Test func cartesiaSettingsKeytermsValidationAndConsentReview() async throws {
         let directory = try makeTempDirectory()

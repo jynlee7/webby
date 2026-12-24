@@ -17,11 +17,12 @@ extension CartesiaSTTClient: CartesiaSTTConnecting {}
 
 /// Orchestrates one Cartesia manual-mode dictation session.
 ///
-/// Consent is checked before the key is read, before any client is created and
-/// before any audio is accepted. Final transcript chunks are delivered live so
-/// text committed before a midstream failure stays in the note. Failed sessions
-/// keep a bounded, memory-only copy of the sent frames for explicit replay on
-/// the on-device recognizer; nothing is uploaded again automatically.
+/// A missing key falls back to on-device recognition without requiring
+/// consent. When a key exists, consent is checked before a client is created,
+/// connected or any audio is accepted. Final transcript chunks are delivered
+/// live so text committed before a midstream failure stays in the note. Failed
+/// sessions keep a bounded, memory-only copy of the sent frames for explicit
+/// replay on the on-device recognizer; nothing is uploaded again automatically.
 @MainActor
 final class CartesiaDictationSession {
     enum FallbackReason: Equatable, Sendable {
@@ -104,11 +105,13 @@ final class CartesiaDictationSession {
         self.maxRetryBytes = max(0, maxRetryBytes)
     }
 
-    /// Checks consent, resolves the key and connects in manual mode.
+    /// Resolves whether a key exists, then checks consent and connects in
+    /// manual mode.
     ///
-    /// No key lookup, client creation, connection or audio happens before
-    /// consent is recorded. Key or connection failures become fallbacks so the
-    /// caller can use on-device recognition.
+    /// A missing or keychain-unavailable key falls back without requiring
+    /// consent. No client creation, connection or audio happens before consent
+    /// is recorded. Key or connection failures become fallbacks so the caller
+    /// can use on-device recognition.
     func begin() async -> BeginOutcome {
         token += 1
         let activeToken = token
@@ -121,34 +124,44 @@ final class CartesiaDictationSession {
         client = nil
         clearTranscriptAndRetry()
 
-        guard hasConsent() else {
-            requiresConsent = true
-            if let oldClient {
-                Task { await oldClient.close() }
-            }
-            return .consentRequired
-        }
-
-        await oldTask?.value
-        if let oldClient {
-            await oldClient.close()
-        }
-        guard token == activeToken else {
-            return .fallback(.connectFailed)
-        }
-
         let credential: CredentialValue?
         do {
             credential = try keyLookup()
         } catch {
+            await finishPrevious(task: oldTask, client: oldClient)
+            guard token == activeToken else {
+                return .fallback(.connectFailed)
+            }
             return .fallback(.keychainUnavailable)
         }
         guard let credential else {
+            await finishPrevious(task: oldTask, client: oldClient)
+            guard token == activeToken else {
+                return .fallback(.connectFailed)
+            }
             return .fallback(.noKey)
         }
         let apiKey = credential.secret.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !apiKey.isEmpty else {
+            await finishPrevious(task: oldTask, client: oldClient)
+            guard token == activeToken else {
+                return .fallback(.connectFailed)
+            }
             return .fallback(.invalidKey)
+        }
+
+        guard hasConsent() else {
+            requiresConsent = true
+            await finishPrevious(task: oldTask, client: oldClient)
+            guard token == activeToken else {
+                return .fallback(.connectFailed)
+            }
+            return .consentRequired
+        }
+
+        await finishPrevious(task: oldTask, client: oldClient)
+        guard token == activeToken else {
+            return .fallback(.connectFailed)
         }
 
         let keyterms = keytermsProvider()
@@ -171,6 +184,16 @@ final class CartesiaDictationSession {
         phase = .active
         startEventLoop(client: candidate, activeToken: activeToken)
         return .ready
+    }
+
+    private func finishPrevious(
+        task: Task<Void, Never>?,
+        client: (any CartesiaSTTConnecting)?
+    ) async {
+        await task?.value
+        if let client {
+            await client.close()
+        }
     }
 
     /// Sends one complete (never padded) audio frame and keeps it for retry.

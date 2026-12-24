@@ -134,6 +134,23 @@ private final class FakeClient: CartesiaSTTConnecting, @unchecked Sendable {
     }
 }
 
+private final class FailingHandshakeTransport: WebSocketTransport, @unchecked Sendable {
+    let error: STTTransportError
+
+    init(error: STTTransportError) {
+        self.error = error
+    }
+
+    func connect(url: URL, headers: [String: String]) async throws {
+        throw error
+    }
+
+    func send(_ text: String) async throws {}
+    func send(_ data: Data) async throws {}
+    func receive() async throws -> STTFrame? { nil }
+    func close() async {}
+}
+
 @MainActor
 private final class FakeClock {
     var now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -193,7 +210,7 @@ private func waitUntil(_ condition: () -> Bool) async {
 
 @MainActor
 @Suite struct CartesiaDictationSessionTests {
-    @Test func consentRequiredBlocksKeyReadClientCreationAndAudio() async {
+    @Test func consentRequiredBlocksClientCreationConnectionAndAudio() async {
         let client = FakeClient()
         let clock = FakeClock()
         let probe = Probe()
@@ -208,15 +225,39 @@ private func waitUntil(_ condition: () -> Bool) async {
 
         #expect(outcome == .consentRequired)
         #expect(session.requiresConsent)
+        #expect(probe.keyReads == 1)
         #expect(probe.consentChecks == 1)
-        #expect(probe.keyReads == 0)
+        #expect(probe.keytermsCalls == 0)
         #expect(probe.factoryCalls.isEmpty)
         #expect(client.connectCalls == 0)
 
         let sent = await session.send(makeFrame(sequence: 1))
         #expect(!sent)
         #expect(client.sentFrames.isEmpty)
-        #expect(probe.keyReads == 0)
+        #expect(probe.factoryCalls.isEmpty)
+    }
+
+    @Test func missingKeyFallsBackWithoutRequiringConsent() async {
+        let client = FakeClient()
+        let probe = Probe()
+        let session = makeSession(
+            client: client,
+            clock: FakeClock(),
+            consent: false,
+            key: .success(nil),
+            probe: probe
+        )
+
+        let outcome = await session.begin()
+
+        #expect(outcome == .fallback(.noKey))
+        #expect(!session.requiresConsent)
+        #expect(probe.keyReads == 1)
+        #expect(probe.consentChecks == 0)
+        #expect(probe.keytermsCalls == 0)
+        #expect(probe.factoryCalls.isEmpty)
+        #expect(client.connectCalls == 0)
+        #expect(client.sentFrames.isEmpty)
     }
 
     @Test func missingKeyAndKeychainFailureFallBack() async {
@@ -265,6 +306,38 @@ private func waitUntil(_ condition: () -> Bool) async {
             #expect(outcome == .fallback(expected))
             #expect(client.connectCalls == 1)
             #expect(client.closeCalls >= 1)
+        }
+    }
+
+    @Test func transportHandshakeFailuresClassifyToFallback() async {
+        let cases: [(STTTransportError, CartesiaDictationSession.FallbackReason)] = [
+            (.disconnected("HTTP 401"), .invalidKey),
+            (.disconnected("HTTP 403"), .invalidKey),
+            (.disconnected("offline"), .unreachable),
+            (.disconnected("unreachable"), .unreachable),
+            (.disconnected("connection closed before open"), .connectFailed),
+        ]
+
+        for (transportError, expected) in cases {
+            let transport = FailingHandshakeTransport(error: transportError)
+            let session = CartesiaDictationSession(
+                hasConsent: { true },
+                keyLookup: { CredentialValue(secret: "test-key") },
+                keyterms: { [] },
+                clientFactory: { apiKey, keyterms in
+                    CartesiaSTTClient(
+                        mode: .manual,
+                        apiKey: apiKey,
+                        transport: transport,
+                        keyterms: keyterms
+                    )
+                }
+            )
+
+            let outcome = await session.begin()
+
+            #expect(outcome == .fallback(expected))
+            #expect(!String(describing: outcome).contains("test-key"))
         }
     }
 
