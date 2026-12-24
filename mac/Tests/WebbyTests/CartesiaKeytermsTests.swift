@@ -324,5 +324,5 @@ private func tab() -> TabBinding {
     #expect(terms.first == "W")
     let joined = terms.joined(separator: ",")
     #expect(joined.count <= CartesiaKeyterms.maxCharacters)
-    #expect(joined.count == 1_145)
+    #expect(joined.count == 1_134)
 }
