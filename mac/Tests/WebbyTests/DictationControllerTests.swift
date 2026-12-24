@@ -1,6 +1,7 @@
 import Foundation
 internal import AVFAudio
 import Testing
+import WebbyCore
 import WebbyVoice
 @testable import Webby
 
@@ -12,6 +13,8 @@ private final class EventLog {
 private final class Output: @unchecked Sendable {
     var texts: [String] = []
     var errors: [String] = []
+    var consentRequests = 0
+    var retryStates: [Bool] = []
 }
 
 private enum TestCaptureFailure: Error {
@@ -226,6 +229,136 @@ private final class ManualSleeper {
     }
 }
 
+private final class ControllerFakeClient: CartesiaSTTConnecting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _connectError: Error?
+    private var _sendError: Error?
+    private var _stopResult: Result<String, Error> = .success("")
+    private var _connectCalls = 0
+    private var _closeCalls = 0
+    private var _stopCalls = 0
+    private var _sentFrames: [PCMFrame] = []
+    private var pending: [Result<STTEvent?, Error>] = []
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<STTEvent?, Error>)] = []
+
+    var connectError: Error? {
+        get { lock.withLock { _connectError } }
+        set { lock.withLock { _connectError = newValue } }
+    }
+
+    var sendError: Error? {
+        get { lock.withLock { _sendError } }
+        set { lock.withLock { _sendError = newValue } }
+    }
+
+    var stopResult: Result<String, Error> {
+        get { lock.withLock { _stopResult } }
+        set { lock.withLock { _stopResult = newValue } }
+    }
+
+    var connectCalls: Int { lock.withLock { _connectCalls } }
+    var closeCalls: Int { lock.withLock { _closeCalls } }
+    var stopCalls: Int { lock.withLock { _stopCalls } }
+    var sentFrames: [PCMFrame] { lock.withLock { _sentFrames } }
+
+    func enqueue(_ event: STTEvent?) {
+        let waiter: CheckedContinuation<STTEvent?, Error>? = lock.withLock {
+            if !waiters.isEmpty {
+                return waiters.removeFirst().continuation
+            }
+            pending.append(.success(event))
+            return nil
+        }
+        waiter?.resume(returning: event)
+    }
+
+    func connect() async throws {
+        let error: Error? = lock.withLock {
+            _connectCalls += 1
+            return _connectError
+        }
+        if let error {
+            throw error
+        }
+    }
+
+    func sendAudio(_ frame: PCMFrame) async throws {
+        let error = lock.withLock { _sendError }
+        if let error {
+            throw error
+        }
+        lock.withLock { _sentFrames.append(frame) }
+    }
+
+    func nextEvent() async throws -> STTEvent? {
+        let id = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<STTEvent?, Error>) in
+                var immediate: Result<STTEvent?, Error>?
+                lock.lock()
+                if Task.isCancelled {
+                    immediate = .failure(CancellationError())
+                } else if !pending.isEmpty {
+                    immediate = pending.removeFirst()
+                } else {
+                    waiters.append((id, continuation))
+                }
+                lock.unlock()
+                if let immediate {
+                    continuation.resume(with: immediate)
+                }
+            }
+        } onCancel: {
+            let waiter: CheckedContinuation<STTEvent?, Error>? = lock.withLock {
+                guard let index = waiters.firstIndex(where: { $0.id == id }) else {
+                    return nil
+                }
+                return waiters.remove(at: index).continuation
+            }
+            waiter?.resume(throwing: CancellationError())
+        }
+    }
+
+    func stopManual() async throws -> String {
+        let result: Result<String, Error> = lock.withLock {
+            _stopCalls += 1
+            return _stopResult
+        }
+        return try result.get()
+    }
+
+    func close() async {
+        lock.withLock { _closeCalls += 1 }
+    }
+}
+
+@MainActor
+private final class ControllerProbe {
+    var keyReads = 0
+    var factoryCalls = 0
+}
+
+@MainActor
+private func makeControllerCartesiaSession(
+    client: ControllerFakeClient,
+    consent: Bool = true,
+    key: Result<CredentialValue?, Error> = .success(CredentialValue(secret: "test-key")),
+    probe: ControllerProbe = ControllerProbe()
+) -> CartesiaDictationSession {
+    CartesiaDictationSession(
+        hasConsent: { consent },
+        keyLookup: {
+            probe.keyReads += 1
+            return try key.get()
+        },
+        keyterms: { [] },
+        clientFactory: { _, _ in
+            probe.factoryCalls += 1
+            return client
+        }
+    )
+}
+
 @MainActor
 private final class Harness {
     let log: EventLog
@@ -233,12 +366,14 @@ private final class Harness {
     let recognizer: FakeRecognizer
     let sleeper: FakeSleeper
     let output: Output
+    let cartesia: CartesiaDictationSession?
     let controller: DictationController
 
     init(
         maxDuration: Duration = .seconds(120),
         ingress: AudioIngress? = nil,
-        nextChunk: (@MainActor () -> AudioIngress.Chunk?)? = nil
+        nextChunk: (@MainActor () -> AudioIngress.Chunk?)? = nil,
+        cartesia: CartesiaDictationSession? = nil
     ) {
         let log = EventLog()
         let capture = FakeCapture(log: log)
@@ -251,6 +386,7 @@ private final class Harness {
         self.recognizer = recognizer
         self.sleeper = sleeper
         self.output = output
+        self.cartesia = cartesia
         self.controller = DictationController(
             capture: capture,
             recognizer: recognizer,
@@ -259,7 +395,10 @@ private final class Harness {
             maxDuration: maxDuration,
             sleep: { duration in await sleeper.sleep(duration) },
             onText: { text in output.texts.append(text) },
-            onError: { message in output.errors.append(message) }
+            onError: { message in output.errors.append(message) },
+            cartesia: cartesia,
+            onRequiresConsent: { output.consentRequests += 1 },
+            onRetryStateChange: { output.retryStates.append($0) }
         )
     }
 }
@@ -843,5 +982,269 @@ private final class Harness {
         #expect(h.recognizer.finishCount == 0)
         #expect(h.recognizer.cancelCount == 1)
         #expect(ingress.pendingCount == 0)
+    }
+
+    @Test func cartesiaConsentRequiredBlocksCaptureLocalAndSend() async {
+        let client = ControllerFakeClient()
+        let probe = ControllerProbe()
+        let session = makeControllerCartesiaSession(
+            client: client,
+            consent: false,
+            probe: probe
+        )
+        let h = Harness(cartesia: session)
+
+        await h.controller.start()
+
+        #expect(h.controller.state == .idle)
+        #expect(h.capture.startCount == 0)
+        #expect(h.recognizer.capabilityCount == 0)
+        #expect(h.recognizer.generations.isEmpty)
+        #expect(h.output.consentRequests == 1)
+        #expect(h.output.errors.count == 1)
+        #expect(probe.keyReads == 0)
+        #expect(probe.factoryCalls == 0)
+        #expect(client.connectCalls == 0)
+        #expect(client.sentFrames.isEmpty)
+    }
+
+    @Test func cartesiaFallbackContinuesWithLocalRecognition() async {
+        let scenarios: [(Result<CredentialValue?, Error>, Error?)] = [
+            (.success(nil), nil),
+            (
+                .success(CredentialValue(secret: "test-key")),
+                STTClientError.transportError("HTTP 401")
+            ),
+            (
+                .success(CredentialValue(secret: "test-key")),
+                STTClientError.transportError("network unreachable")
+            ),
+        ]
+
+        for (key, connectError) in scenarios {
+            let client = ControllerFakeClient()
+            client.connectError = connectError
+            let session = makeControllerCartesiaSession(client: client, key: key)
+            let h = Harness(cartesia: session)
+
+            await h.controller.start()
+
+            #expect(h.controller.state == .recording)
+            #expect(h.capture.startCount == 1)
+            #expect(h.recognizer.generations == [1])
+            #expect(h.output.texts.isEmpty)
+            #expect(h.output.errors.isEmpty)
+            h.controller.cancel()
+        }
+    }
+
+    @Test func cartesiaFallbackLocalUnavailableOrDeniedOffersTyping() async {
+        let unavailableSession = makeControllerCartesiaSession(
+            client: ControllerFakeClient(),
+            key: .success(nil)
+        )
+        let unavailable = Harness(cartesia: unavailableSession)
+        unavailable.recognizer.capabilityValue = .unavailable(.microphoneDenied)
+
+        await unavailable.controller.start()
+
+        #expect(unavailable.controller.state == .unavailable(.microphoneDenied))
+        #expect(unavailable.capture.startCount == 0)
+        #expect(unavailable.recognizer.generations.isEmpty)
+        #expect(unavailable.output.errors == ["microphoneDenied"])
+
+        let deniedSession = makeControllerCartesiaSession(
+            client: ControllerFakeClient(),
+            key: .success(nil)
+        )
+        let denied = Harness(cartesia: deniedSession)
+        denied.recognizer.startResult = .failure(.microphoneDenied)
+
+        await denied.controller.start()
+
+        #expect(denied.controller.state == .unavailable(.microphoneDenied))
+        #expect(denied.capture.startCount == 0)
+        #expect(denied.recognizer.generations == [1])
+        #expect(denied.output.errors == ["microphoneDenied"])
+    }
+
+    @Test func cartesiaReadyConvertsSendsDeliversAndStops() async throws {
+        let ingress = try AudioIngress(
+            configuration: .init(slots: 8, maxFrames: 8_192, maxChannels: 1)
+        )
+        let client = ControllerFakeClient()
+        let session = makeControllerCartesiaSession(client: client)
+        let h = Harness(ingress: ingress, cartesia: session)
+
+        await h.controller.start()
+        #expect(h.controller.state == .recording)
+        #expect(h.capture.startCount == 1)
+        #expect(h.recognizer.generations.isEmpty)
+
+        let buffer = try makeTestBuffer(sampleRate: 16_000, frames: 1_600, base: 0.1)
+        #expect(ingress.publish(buffer))
+        await waitUntilEventually { client.sentFrames.count == 1 }
+        #expect(client.sentFrames.count == 1)
+        if let frame = client.sentFrames.first {
+            #expect(frame.bytes.count == PCMFrame.byteCount)
+            #expect(!frame.isPadded)
+            #expect(frame.sequence == 0)
+        }
+
+        client.enqueue(.transcript(text: "hello", isFinal: true))
+        await waitUntilEventually { h.output.texts == ["hello"] }
+        #expect(h.output.texts == ["hello"])
+
+        client.stopResult = .success(" done")
+        await h.controller.stop()
+
+        #expect(h.controller.state == .idle)
+        #expect(h.capture.stopCount == 1)
+        #expect(h.output.texts == ["hello", " done"])
+        #expect(client.stopCalls == 1)
+        #expect(!h.controller.canRetryLocal)
+    }
+
+    @Test func cartesiaMidstreamFailureKeepsTextAndRetryReplaysLocallyOnce() async throws {
+        let ingress = try AudioIngress(
+            configuration: .init(slots: 8, maxFrames: 8_192, maxChannels: 1)
+        )
+        let client = ControllerFakeClient()
+        let session = makeControllerCartesiaSession(client: client)
+        let h = Harness(ingress: ingress, cartesia: session)
+
+        await h.controller.start()
+        let buffer = try makeTestBuffer(sampleRate: 16_000, frames: 1_600, base: 0.1)
+        #expect(ingress.publish(buffer))
+        await waitUntilEventually { client.sentFrames.count == 1 }
+        #expect(client.sentFrames.count == 1)
+
+        client.enqueue(.transcript(text: "kept", isFinal: true))
+        await waitUntilEventually { h.output.texts == ["kept"] }
+        #expect(h.output.texts == ["kept"])
+
+        client.enqueue(.error("boom"))
+        await waitUntilEventually { h.controller.state == .failed("boom") }
+        #expect(h.controller.state == .failed("boom"))
+        #expect(h.capture.stopCount == 1)
+        #expect(!h.capture.isRunning)
+        #expect(h.output.texts == ["kept"])
+        #expect(h.controller.canRetryLocal)
+        #expect(h.controller.retryAvailable)
+        #expect(h.recognizer.appendedValues.isEmpty)
+        #expect(h.recognizer.generations.isEmpty)
+
+        h.recognizer.finishSegments = [
+            SpeechSegment(generation: 1, text: "kept more")
+        ]
+        await h.controller.retryWithLocal()
+
+        #expect(h.controller.state == .idle)
+        #expect(h.recognizer.generations == [1])
+        #expect(h.recognizer.appendedValues.count == 1)
+        #expect(h.output.texts == ["kept", " more"])
+        #expect(!h.controller.canRetryLocal)
+        #expect(h.capture.startCount == 1)
+        #expect(h.capture.stopCount == 1)
+        #expect(h.output.retryStates.last == false)
+    }
+
+    @Test func cartesiaRetryUnavailableKeepsFailedStateForTyping() async throws {
+        let ingress = try AudioIngress(
+            configuration: .init(slots: 8, maxFrames: 8_192, maxChannels: 1)
+        )
+        let client = ControllerFakeClient()
+        let session = makeControllerCartesiaSession(client: client)
+        let h = Harness(ingress: ingress, cartesia: session)
+
+        await h.controller.start()
+        let buffer = try makeTestBuffer(sampleRate: 16_000, frames: 1_600, base: 0.1)
+        #expect(ingress.publish(buffer))
+        await waitUntilEventually { client.sentFrames.count == 1 }
+        client.enqueue(.error("boom"))
+        await waitUntilEventually { h.controller.state == .failed("boom") }
+        #expect(h.controller.canRetryLocal)
+
+        h.recognizer.capabilityValue = .unavailable(.microphoneDenied)
+        await h.controller.retryWithLocal()
+
+        #expect(h.controller.state == .failed("microphoneDenied"))
+        #expect(h.recognizer.generations.isEmpty)
+        #expect(h.recognizer.appendedValues.isEmpty)
+        #expect(h.capture.startCount == 1)
+        #expect(h.output.errors.last == "microphoneDenied")
+        #expect(h.controller.canRetryLocal)
+    }
+
+    @Test func cartesiaCancelClearsRetryAndIgnoresLateCallbacks() async throws {
+        let ingress = try AudioIngress(
+            configuration: .init(slots: 8, maxFrames: 8_192, maxChannels: 1)
+        )
+        let client = ControllerFakeClient()
+        let session = makeControllerCartesiaSession(client: client)
+        let h = Harness(ingress: ingress, cartesia: session)
+
+        await h.controller.start()
+        let buffer = try makeTestBuffer(sampleRate: 16_000, frames: 1_600, base: 0.1)
+        #expect(ingress.publish(buffer))
+        await waitUntilEventually { client.sentFrames.count == 1 }
+        client.enqueue(.transcript(text: "kept", isFinal: true))
+        await waitUntilEventually { h.output.texts == ["kept"] }
+        client.enqueue(.error("boom"))
+        await waitUntilEventually { h.controller.state == .failed("boom") }
+        #expect(h.controller.canRetryLocal)
+
+        h.controller.cancel()
+        #expect(h.controller.state == .idle)
+        #expect(!h.controller.canRetryLocal)
+        #expect(session.takeRetryFrames().isEmpty)
+        #expect(h.output.texts == ["kept"])
+
+        client.enqueue(.transcript(text: "late", isFinal: true))
+        for _ in 0..<20 {
+            await Task.yield()
+        }
+        #expect(h.output.texts == ["kept"])
+        #expect(h.controller.state == .idle)
+    }
+
+    @Test func cartesiaRestartIgnoresStaleSessionEvents() async {
+        let firstClient = ControllerFakeClient()
+        let secondClient = ControllerFakeClient()
+        var created = 0
+        let session = CartesiaDictationSession(
+            hasConsent: { true },
+            keyLookup: { CredentialValue(secret: "test-key") },
+            keyterms: { [] },
+            clientFactory: { _, _ in
+                if created == 0 {
+                    created += 1
+                    return firstClient
+                }
+                return secondClient
+            }
+        )
+        let h = Harness(cartesia: session)
+
+        await h.controller.start()
+        #expect(h.controller.state == .recording)
+        firstClient.enqueue(.transcript(text: "first", isFinal: true))
+        await waitUntilEventually { h.output.texts == ["first"] }
+
+        h.controller.cancel()
+        #expect(h.controller.state == .idle)
+
+        await h.controller.start()
+        #expect(h.controller.state == .recording)
+        #expect(secondClient.connectCalls == 1)
+
+        firstClient.enqueue(.transcript(text: "stale", isFinal: true))
+        secondClient.enqueue(.transcript(text: "second", isFinal: true))
+        await waitUntilEventually { h.output.texts.count >= 2 }
+        for _ in 0..<20 {
+            await Task.yield()
+        }
+        #expect(h.output.texts == ["first", "second"])
+        h.controller.cancel()
     }
 }
