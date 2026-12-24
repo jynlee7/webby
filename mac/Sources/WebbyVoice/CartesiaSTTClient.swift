@@ -149,6 +149,25 @@ public final class CartesiaSTTClient: @unchecked Sendable {
         Self.makeURL(mode: mode, language: language, keyterms: keyterms)
     }
 
+    /// Creates an idle-close controller for `window` whose timeout closes this
+    /// client through a weak reference. Callers may instead construct
+    /// `CartesiaIdleCloseController` directly with their own timeout callback.
+    public func makeIdleCloseController(
+        window: STTIdleWindow,
+        sleep: @escaping @Sendable (Duration) async -> Void = { duration in
+            try? await Task.sleep(for: duration)
+        }
+    ) -> CartesiaIdleCloseController {
+        let controller = CartesiaIdleCloseController(sleep: sleep) { [weak self] in
+            Task {
+                guard let self else { return }
+                await self.close()
+            }
+        }
+        controller.arm(window)
+        return controller
+    }
+
     /// Connects the transport.
     ///
     /// Missing/empty API key throws `.missingCredential` without touching the
@@ -404,5 +423,108 @@ public final class CartesiaSTTClient: @unchecked Sendable {
             result.append(term)
         }
         return result
+    }
+}
+
+/// Idle windows used to close an otherwise idle Cartesia STT session.
+public enum STTIdleWindow: Equatable, Sendable {
+    case firstListen
+    case followUp
+
+    public var duration: Duration {
+        switch self {
+        case .firstListen:
+            return .seconds(20)
+        case .followUp:
+            return .seconds(8)
+        }
+    }
+}
+
+/// Tracks one idle-close timer and invokes `onTimeout` only for the current arm.
+///
+/// Every arm or disarm advances a generation counter under a lock. A sleeping
+/// task checks that generation (and cancellation) before firing, so a stale or
+/// cancelled timer can never invoke `onTimeout`; `onTimeout` runs outside the
+/// lock. The sleep is injected so tests never wait on a real clock.
+public final class CartesiaIdleCloseController: @unchecked Sendable {
+    private let sleep: @Sendable (Duration) async -> Void
+    private let onTimeout: @Sendable () -> Void
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var armed = false
+    private var currentDuration: Duration?
+    private var task: Task<Void, Never>?
+
+    public init(
+        sleep: @escaping @Sendable (Duration) async -> Void = { duration in
+            try? await Task.sleep(for: duration)
+        },
+        onTimeout: @escaping @Sendable () -> Void
+    ) {
+        self.sleep = sleep
+        self.onTimeout = onTimeout
+    }
+
+    public var isArmed: Bool {
+        lock.withLock { armed }
+    }
+
+    public var armedDuration: Duration? {
+        lock.withLock { currentDuration }
+    }
+
+    /// Starts a fresh idle timer for `window`, replacing any previous timer.
+    public func arm(_ window: STTIdleWindow) {
+        let duration = window.duration
+        lock.lock()
+        generation &+= 1
+        let token = generation
+        task?.cancel()
+        armed = true
+        currentDuration = duration
+        task = Task { [weak self, sleep] in
+            await sleep(duration)
+            guard !Task.isCancelled else { return }
+            self?.fire(ifGeneration: token)
+        }
+        lock.unlock()
+    }
+
+    /// Stops any current timer. Safe to call repeatedly or before arming.
+    public func disarm() {
+        lock.withLock {
+            generation &+= 1
+            task?.cancel()
+            task = nil
+            armed = false
+            currentDuration = nil
+        }
+    }
+
+    /// A turn start cancels the current idle timer; all other events leave it run.
+    public func handle(_ event: STTEvent) {
+        if event == .turnStart {
+            disarm()
+        }
+    }
+
+    deinit {
+        task?.cancel()
+    }
+
+    private func fire(ifGeneration token: UInt64) {
+        let shouldFire: Bool = lock.withLock {
+            guard armed, generation == token else {
+                return false
+            }
+            armed = false
+            currentDuration = nil
+            task = nil
+            return true
+        }
+        if shouldFire {
+            onTimeout()
+        }
     }
 }
