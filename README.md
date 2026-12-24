@@ -52,3 +52,28 @@ are lost.
 
 See [Chrome integration validation](CHROME-VALIDATION.md) for the recorded browser
 observations and remaining manual checks.
+
+## Privacy: what leaves the Mac
+
+Notes, skins, settings and saved conversations stay on your Mac. Saving, URL
+matching, the Chrome extension and its local native messaging host do not use a
+network. Webby has no analytics and no Webby-operated server.
+
+Two optional features send content off the Mac. Each uses your own API key, which you
+enter in **Settings → Voice & AI** and Webby stores in the macOS Keychain.
+
+- **Dictation (Cartesia).** On-device dictation uses Apple's Speech framework and keeps
+audio on the Mac. If Cartesia dictation is enabled and you accept the first-use consent
+sheet, Webby streams recorded audio to Cartesia while the microphone is on. A notice
+beside the microphone stays visible for the whole session, and nothing is captured or
+sent before consent is saved. To improve recognition, Webby may send keyterms: the
+workspace title and the 20 most-used tags from notes in that workspace that are not
+trashed, not marked "Keep away from AI", and not ephemeral. Tags that appear only in
+excluded notes are never sent. You can turn keyterms off. Audio kept for retrying a
+failed session stays in memory only and is released on success, retry, cancel,
+dismiss, target loss, or expiry. Typing is always available.
+- **Agent answers (Anthropic).** When you ask a question in the agent panel, Webby
+sends your question and the eligible notes to Anthropic's Messages API. Trashed,
+ephemeral and "Keep away from AI" notes are omitted from what the agent sees.
+
+Declining consent or removing a key leaves on-device dictation and typing available.
