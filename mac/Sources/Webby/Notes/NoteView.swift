@@ -11,6 +11,21 @@ enum DictationUIState: Equatable, Sendable {
     case failed(String)
 }
 
+/// Pure presentation rules for the Cartesia dictation notice and retry actions.
+enum DictationNotice {
+    static let cartesiaText = "AI speech processing by Cartesia. Audio is recorded and may be shared with Cartesia."
+
+    static func showsCartesiaNotice(isActive: Bool, usesCartesia: Bool) -> Bool {
+        isActive && usesCartesia
+    }
+
+    static func showsRetryActions(canRetry: Bool, state: DictationUIState) -> Bool {
+        guard canRetry else { return false }
+        if case .failed = state { return true }
+        return false
+    }
+}
+
 /// Pure text insertion helpers for final dictation segments.
 enum DictationInsertion {
     /// Appends a final segment at the current end of the text. Empty segments are
@@ -114,6 +129,10 @@ final class NoteModel {
     var dictationState: DictationUIState = .idle
     /// Visible feedback for unavailable, failed and pending-limit states.
     var dictationStatusMessage: String?
+    /// True while the active dictation session sends audio to Cartesia.
+    var dictationShowsCartesiaNotice = false
+    /// True when a failed Cartesia session still has audio to retry on-device.
+    var dictationCanRetry = false
 
     /// The active editor receives final dictation segments through its normal
     /// NSTextView change path; without one, the draft is appended directly.
@@ -134,6 +153,8 @@ final class NoteModel {
     @ObservationIgnored var stopDictation: @MainActor () -> Void = {}
     @ObservationIgnored var cancelDictation: @MainActor () -> Void = {}
     @ObservationIgnored var typeInstead: @MainActor () -> Void = {}
+    @ObservationIgnored var retryDictation: @MainActor () -> Void = {}
+    @ObservationIgnored var dismissRetry: @MainActor () -> Void = {}
 
     init(id: UUID, text: String, collapsed: Bool, isEditable: Bool, themes: NoteThemes) {
         self.id = id
@@ -369,47 +390,70 @@ struct NoteView: View {
     }
 
     private var dictationControls: some View {
-        HStack(spacing: 4) {
-            switch model.dictationState {
-            case .idle:
-                if let message = model.dictationStatusMessage {
-                    dictationStatusText(message)
+        VStack(alignment: .leading, spacing: 3) {
+            if DictationNotice.showsCartesiaNotice(
+                isActive: model.isDictationActive,
+                usesCartesia: model.dictationShowsCartesiaNotice
+            ) {
+                Text(DictationNotice.cartesiaText)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color(surface.text))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(DictationNotice.cartesiaText)
+            }
+            HStack(spacing: 4) {
+                switch model.dictationState {
+                case .idle:
+                    if let message = model.dictationStatusMessage {
+                        dictationStatusText(message)
+                    }
+                    if model.dictationAvailable {
+                        NoteIconButton(symbol: "mic", label: "Dictate", action: model.startDictation)
+                    }
+                case .recording:
+                    dictationStatusText("Listening…")
+                    if let message = model.dictationStatusMessage {
+                        dictationStatusText(message)
+                    }
+                    Spacer(minLength: 4)
+                    NoteIconButton(symbol: "stop.fill", label: "Stop dictation", action: { model.stopDictationSession() })
+                    NoteIconButton(symbol: "xmark", label: "Cancel dictation", action: { model.cancelDictationSession() })
+                case .stopping:
+                    dictationStatusText("Stopping…")
+                    if let message = model.dictationStatusMessage {
+                        dictationStatusText(message)
+                    }
+                    Spacer(minLength: 4)
+                    NoteIconButton(symbol: "stop.fill", label: "Stop dictation", action: { model.stopDictationSession() })
+                        .disabled(true)
+                    NoteIconButton(symbol: "xmark", label: "Cancel dictation", action: { model.cancelDictationSession() })
+                case .unavailable(let message), .failed(let message):
+                    dictationStatusText(model.dictationStatusMessage ?? message)
+                    Spacer(minLength: 4)
+                    if DictationNotice.showsRetryActions(canRetry: model.dictationCanRetry, state: model.dictationState) {
+                        Button("Retry on Device") {
+                            model.retryDictation()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color(theme.icons.tint))
+                        .accessibilityLabel("Retry on Device")
+                    }
+                    Button("Type instead") {
+                        model.dismissRetry()
+                        model.typeInstead()
+                        model.focusRequest += 1
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color(theme.icons.tint))
+                    .accessibilityLabel("Type instead")
                 }
-                if model.dictationAvailable {
-                    NoteIconButton(symbol: "mic", label: "Dictate", action: model.startDictation)
-                }
-            case .recording:
-                dictationStatusText("Listening…")
-                if let message = model.dictationStatusMessage {
-                    dictationStatusText(message)
-                }
-                Spacer(minLength: 4)
-                NoteIconButton(symbol: "stop.fill", label: "Stop dictation", action: { model.stopDictationSession() })
-                NoteIconButton(symbol: "xmark", label: "Cancel dictation", action: { model.cancelDictationSession() })
-            case .stopping:
-                dictationStatusText("Stopping…")
-                if let message = model.dictationStatusMessage {
-                    dictationStatusText(message)
-                }
-                Spacer(minLength: 4)
-                NoteIconButton(symbol: "stop.fill", label: "Stop dictation", action: { model.stopDictationSession() })
-                    .disabled(true)
-                NoteIconButton(symbol: "xmark", label: "Cancel dictation", action: { model.cancelDictationSession() })
-            case .unavailable(let message), .failed(let message):
-                dictationStatusText(model.dictationStatusMessage ?? message)
-                Spacer(minLength: 4)
-                Button("Type instead") {
-                    model.typeInstead()
-                    model.focusRequest += 1
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Color(theme.icons.tint))
-                .accessibilityLabel("Type instead")
             }
         }
         .padding(.horizontal, 6)
-        .frame(height: 24)
+        .padding(.vertical, 3)
+        .frame(minHeight: 24)
         .background {
             if surface.image != nil {
                 Color(theme.textBacking(page: scheme == .dark ? .dark : .light))

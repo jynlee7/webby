@@ -24,6 +24,16 @@ enum ImportState: Equatable, Sendable {
     case failed(String)
 }
 
+/// Optional retry surface implemented by the Cartesia-capable dictation controller.
+@MainActor
+protocol RetryableDictationControlling: AnyObject {
+    var canRetryLocal: Bool { get }
+    func retryWithLocal() async
+    func dismissRetry()
+}
+
+extension DictationController: RetryableDictationControlling {}
+
 /// Owns the notes: the store, the overlays for the current app, autosave with retry,
 /// trash with Undo, and the quit flush.
 ///
@@ -70,6 +80,8 @@ final class NotesController {
     private var dictationTargetID: UUID?
     private weak var dictationTargetModel: NoteModel?
     private var dictationStartTask: Task<Void, Never>?
+    /// Set by the app wiring; reports whether the current session uses Cartesia.
+    var dictationIsUsingCartesia: (@MainActor () -> Bool)?
     private var toasts: [UUID: UndoToast] = [:]
     private let banner = StatusBanner()
     private var onboardingShown = false
@@ -144,6 +156,12 @@ final class NotesController {
         }
     }
 
+    /// The note currently receiving dictation, for the Cartesia keyterms provider.
+    var dictationTargetNote: Note? {
+        guard let id = dictationTargetID else { return nil }
+        return store.note(id: id)
+    }
+
     /// Receives a final dictation segment from the shared controller. The target
     /// note is revalidated before insertion so late results cannot resurrect a
     /// closed, trashed or read-only note.
@@ -165,27 +183,51 @@ final class NotesController {
         model.dictationStatusMessage = message
     }
 
+    /// Updates the active target's retry affordance. A failed Cartesia session keeps
+    /// its target alive while buffered audio can be replayed on-device.
+    func receiveDictationRetryState(_ canRetry: Bool) {
+        guard let id = dictationTargetID,
+              let model = dictationTargetModel,
+              let note = store.note(id: id), note.trashedAt == nil,
+              let window = windows[id], window.model === model
+        else {
+            dictationTargetModel?.dictationCanRetry = false
+            return
+        }
+        model.dictationCanRetry = canRetry
+    }
+
     func receiveDictationState(_ state: DictationController.State) {
         guard let id = dictationTargetID, let model = dictationTargetModel else { return }
+        let usesCartesia = dictationIsUsingCartesia?() ?? false
         switch state {
         case .requestingPermission, .preparing:
             break
         case .recording:
             model.dictationState = .recording
             model.dictationStatusMessage = nil
+            model.dictationCanRetry = false
+            model.dictationShowsCartesiaNotice = usesCartesia
         case .stopping:
             model.dictationState = .stopping
             model.dictationStatusMessage = nil
+            model.dictationCanRetry = false
+            model.dictationShowsCartesiaNotice = usesCartesia
         case .unavailable(let error):
             let message = String(describing: error)
             model.dictationState = .unavailable(message)
             model.dictationStatusMessage = message
+            model.dictationCanRetry = false
+            model.dictationShowsCartesiaNotice = false
         case .failed(let message):
             model.dictationState = .failed(message)
             model.dictationStatusMessage = message
+            model.dictationShowsCartesiaNotice = false
         case .idle:
             model.dictationState = .idle
             model.dictationStatusMessage = nil
+            model.dictationShowsCartesiaNotice = false
+            model.dictationCanRetry = false
             clearDictationTarget(if: id)
         }
     }
@@ -211,6 +253,8 @@ final class NotesController {
         dictationTargetID = id
         dictationTargetModel = window.model
         window.model.dictationStatusMessage = nil
+        window.model.dictationShowsCartesiaNotice = false
+        window.model.dictationCanRetry = false
         let task = Task { @MainActor [weak self] in
             guard !Task.isCancelled, let self else { return }
             guard self.dictationTargetID == id, let dictation = self.dictation else { return }
@@ -228,6 +272,8 @@ final class NotesController {
             if let model = self.dictationTargetModel {
                 model.dictationState = .idle
                 model.dictationStatusMessage = nil
+                model.dictationShowsCartesiaNotice = false
+                model.dictationCanRetry = false
             }
             self.clearDictationTarget(if: id)
         }
@@ -236,35 +282,69 @@ final class NotesController {
     private func cancelDictation(for id: UUID) {
         guard dictationTargetID == id else { return }
         let model = dictationTargetModel
+        (dictation as? any RetryableDictationControlling)?.dismissRetry()
         dictation?.cancel()
         if dictationTargetID == id {
             clearDictationTarget(if: id)
         }
         model?.dictationState = .idle
         model?.dictationStatusMessage = nil
+        model?.dictationShowsCartesiaNotice = false
+        model?.dictationCanRetry = false
     }
 
     private func cancelAllDictation() {
         dictationStartTask?.cancel()
         dictationStartTask = nil
         let model = dictationTargetModel
+        (dictation as? any RetryableDictationControlling)?.dismissRetry()
         dictation?.cancel()
         model?.dictationState = .idle
         model?.dictationStatusMessage = nil
+        model?.dictationShowsCartesiaNotice = false
+        model?.dictationCanRetry = false
         dictationTargetID = nil
         dictationTargetModel = nil
     }
 
     private func clearDictationTarget(if id: UUID? = nil) {
         if let id, dictationTargetID != id { return }
+        dictationTargetModel?.dictationShowsCartesiaNotice = false
+        dictationTargetModel?.dictationCanRetry = false
         dictationTargetID = nil
         dictationTargetModel = nil
         dictationStartTask?.cancel()
         dictationStartTask = nil
     }
 
+    private func retryDictation(for id: UUID) {
+        guard !isImporting,
+              isWritable,
+              dictationTargetID == id,
+              let window = windows[id],
+              let note = store.note(id: id), note.trashedAt == nil,
+              let model = dictationTargetModel, window.model === model,
+              model.dictationCanRetry,
+              let retryable = dictation as? any RetryableDictationControlling
+        else { return }
+        model.dictationCanRetry = false
+        model.dictationShowsCartesiaNotice = false
+        Task { @MainActor in
+            await retryable.retryWithLocal()
+        }
+    }
+
+    private func dismissDictationRetry(for id: UUID) {
+        guard dictationTargetID == id else { return }
+        (dictation as? any RetryableDictationControlling)?.dismissRetry()
+        dictationTargetModel?.dictationCanRetry = false
+    }
+
     private func typeInstead(for id: UUID) {
         guard let model = windows[id]?.model else { return }
+        if model.dictationCanRetry {
+            dismissDictationRetry(for: id)
+        }
         model.dictationStatusMessage = nil
         model.focusRequest += 1
     }
@@ -929,6 +1009,8 @@ final class NotesController {
         model.stopDictation = { [weak self] in self?.stopDictation(for: id) }
         model.cancelDictation = { [weak self] in self?.cancelDictation(for: id) }
         model.typeInstead = { [weak self] in self?.typeInstead(for: id) }
+        model.retryDictation = { [weak self] in self?.retryDictation(for: id) }
+        model.dismissRetry = { [weak self] in self?.dismissDictationRetry(for: id) }
 
         let controller = NoteWindowController(model: model, assets: assets)
         controller.onUserLayout = { [weak self] in self?.userLaidOut(id) }

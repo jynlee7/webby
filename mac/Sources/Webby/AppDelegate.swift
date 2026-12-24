@@ -1,11 +1,12 @@
 import AppKit
 import OSLog
+import SwiftUI
 import WebbyAgent
 import WebbyCore
 import WebbyVoice
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let chromeBridge = ChromeBridge()
     private let openTabs = OpenTabsFeed()
     private let browser = BrowserMonitor()
@@ -26,6 +27,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var skins: SkinStore!
     private var skinImporter: SkinImporter!
     private var dictationController: DictationController?
+    private let credentials = KeychainCredentialStore()
+    private let cartesiaActivity = CartesiaActivity()
+    private var voiceSettings: VoiceSettingsModel!
+    private var consentModel: CartesiaConsentModel!
+    private var consentWindow: NSWindow?
     private var pendingSkinURLs: [URL] = []
     private var accessibilityObserver: NSObjectProtocol?
     private let logger = Logger(subsystem: Webby.bundleID, category: "app")
@@ -36,6 +42,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         permission = AccessibilityPermission()
         monitor = ContextMonitor(permission: permission, browser: browser)
         settingsStore = SettingsStore()
+        voiceSettings = VoiceSettingsModel(settings: settingsStore, credentials: credentials)
+        consentModel = CartesiaConsentModel(settings: settingsStore)
         let noteStore = NoteStore()
         skins = SkinStore(
             userRoot: Self.userSkinsRoot,
@@ -50,17 +58,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let assets = SkinAssetCache(folder: skins.assetFolderProvider)
         skins.assetCache = assets
         notes = NotesController(store: noteStore, monitor: monitor, permission: permission, skins: skins, assets: assets)
+        notes.dictationIsUsingCartesia = { [weak self] in self?.cartesiaActivity.isActive ?? false }
         if let ingress = try? AudioIngress() {
             let capture = AudioEngineHost(ingress: ingress)
             let speech = LocalSpeech()
             let recognizer = LocalSpeechRecognizerAdapter(speech: speech)
+            let cartesia = CartesiaDictationSession(
+                hasConsent: { [weak self] in
+                    guard let self else { return false }
+                    return CartesiaConsent.isAccepted(in: self.settingsStore.settings)
+                },
+                keyLookup: { [weak self] in
+                    guard let self else { return nil }
+                    return try self.credentials.storedValue(for: .cartesiaAPIKey)
+                },
+                keyterms: { [weak self] in
+                    guard let self, let target = self.notes.dictationTargetNote else { return [] }
+                    return CartesiaKeyterms.extract(
+                        targetNote: target,
+                        notes: self.notes.libraryNotes,
+                        workspaces: self.notes.libraryWorkspaces,
+                        enabled: self.settingsStore.settings.cartesiaKeytermsEnabled
+                    )
+                },
+                clientFactory: { [cartesiaActivity] apiKey, keyterms in
+                    let client = CartesiaSTTClient(
+                        mode: .manual,
+                        apiKey: apiKey,
+                        transport: URLSessionWebSocketTransport(),
+                        keyterms: keyterms
+                    )
+                    return TrackingCartesiaClient(client: client, activity: cartesiaActivity)
+                }
+            )
             let dictation = DictationController(
                 capture: capture,
                 recognizer: recognizer,
                 ingress: ingress,
                 onText: { [weak self] text in self?.notes.receiveDictationText(text) },
                 onError: { [weak self] message in self?.notes.receiveDictationError(message) },
-                onStateChange: { [weak self] state in self?.notes.receiveDictationState(state) }
+                onStateChange: { [weak self] state in self?.notes.receiveDictationState(state) },
+                cartesia: cartesia,
+                onRequiresConsent: { [weak self] in self?.presentCartesiaConsent() },
+                onRetryStateChange: { [weak self] canRetry in
+                    guard let self else { return }
+                    if !canRetry { self.cartesiaActivity.clear() }
+                    self.notes.receiveDictationRetryState(canRetry)
+                }
             )
             dictationController = dictation
             notes.attachDictation(dictation)
@@ -241,7 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let controller = AgentController(
             notes: notes,
             dependencies: AgentController.Dependencies(
-                credentials: KeychainCredentialStore(),
+                credentials: credentials,
                 currentContext: { [weak self] in self?.monitor.context },
                 model: { [weak self] in AgentModelSetting.resolve(self?.settingsStore.settings.agentModel ?? "") },
                 queryRules: { [weak self] in self?.settingsStore.settings.enabledQueryRules ?? QueryRules.builtIns },
@@ -288,7 +332,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 hotkeys: hotkeys,
                 permission: permission,
                 chrome: chromeSettings,
-                storedShortcutProblem: storedShortcutProblem
+                storedShortcutProblem: storedShortcutProblem,
+                voice: voiceSettings,
+                consent: consentModel,
+                presentConsent: { [weak self] in self?.presentCartesiaConsent() },
+                credentials: credentials
             )
             window.onClose = { [weak self] in self?.settingsClosed() }
             window.onQueryRulesChange = { [weak self] rules in
@@ -328,6 +376,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let pid = monitor.app?.pid {
             NSRunningApplication(processIdentifier: pid)?.activate()
         }
+    }
+
+    // MARK: Cartesia consent
+
+    /// Shows the first-use or review consent sheet. Nothing is captured or sent here;
+    /// only accepting persists the consent version, and the next Dictate starts fresh.
+    private func presentCartesiaConsent() {
+        if consentModel.requiresConsent() {
+            _ = consentModel.requestConsentIfNeeded()
+        } else {
+            consentModel.isPresented = true
+            consentModel.problemMessage = nil
+        }
+        if let window = consentWindow {
+            NSApp.activate()
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        let host = CartesiaConsentHost(model: consentModel) { [weak self] in
+            self?.closeCartesiaConsent()
+        }
+        let hosting = NSHostingController(rootView: host)
+        hosting.sizingOptions = [.preferredContentSize]
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "Cartesia Consent"
+        window.styleMask = [.titled, .closable]
+        window.isReleasedWhenClosed = false
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        window.delegate = self
+        window.center()
+        consentWindow = window
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func closeCartesiaConsent() {
+        consentWindow?.orderOut(nil)
+        consentWindow = nil
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === consentWindow else { return }
+        consentWindow = nil
+        consentModel.cancel()
     }
 
     /// Webby is running from a temporary App Translocation mount, so Chrome can't be
@@ -373,5 +465,86 @@ private extension NSMenu {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         item.submenu = submenu
         addItem(item)
+    }
+}
+
+private struct CartesiaConsentHost: View {
+    let model: CartesiaConsentModel
+    let onClose: @MainActor () -> Void
+
+    var body: some View {
+        CartesiaConsentView(model: model)
+            .onChange(of: model.isPresented) { _, presented in
+                if !presented { onClose() }
+            }
+    }
+}
+
+/// Thread-safe track of which Cartesia client currently holds the connection, so an
+/// older session's asynchronous close cannot clear a newer session's notice state.
+private final class CartesiaActivity: @unchecked Sendable {
+    private let lock = NSLock()
+    private var activeToken: UUID?
+
+    var isActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeToken != nil
+    }
+
+    func connected(_ token: UUID) {
+        lock.lock()
+        activeToken = token
+        lock.unlock()
+    }
+
+    func disconnected(_ token: UUID) {
+        lock.lock()
+        if activeToken == token { activeToken = nil }
+        lock.unlock()
+    }
+
+    func clear() {
+        lock.lock()
+        activeToken = nil
+        lock.unlock()
+    }
+}
+
+private final class TrackingCartesiaClient: CartesiaSTTConnecting, @unchecked Sendable {
+    private let base: CartesiaSTTClient
+    private let activity: CartesiaActivity
+    private let token = UUID()
+
+    init(client: CartesiaSTTClient, activity: CartesiaActivity) {
+        self.base = client
+        self.activity = activity
+    }
+
+    func connect() async throws {
+        do {
+            try await base.connect()
+            activity.connected(token)
+        } catch {
+            activity.disconnected(token)
+            throw error
+        }
+    }
+
+    func sendAudio(_ frame: PCMFrame) async throws {
+        try await base.sendAudio(frame)
+    }
+
+    func nextEvent() async throws -> STTEvent? {
+        try await base.nextEvent()
+    }
+
+    func stopManual() async throws -> String {
+        try await base.stopManual()
+    }
+
+    func close() async {
+        activity.disconnected(token)
+        await base.close()
     }
 }

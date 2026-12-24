@@ -273,4 +273,41 @@ private final class FakeDictationEditor: DictationTextEditing {
         #expect(DictationEditorPolicy.shouldDeferInsertion(hasMarkedText: true))
         #expect(!DictationEditorPolicy.shouldDeferInsertion(hasMarkedText: false))
     }
+
+    // MARK: Cartesia notice and retry presentation
+
+    @Test func cartesiaNoticeShowsOnlyForActiveCartesiaDictation() {
+        #expect(DictationNotice.cartesiaText == "AI speech processing by Cartesia. Audio is recorded and may be shared with Cartesia.")
+        #expect(DictationNotice.showsCartesiaNotice(isActive: true, usesCartesia: true))
+        #expect(!DictationNotice.showsCartesiaNotice(isActive: true, usesCartesia: false))
+        #expect(!DictationNotice.showsCartesiaNotice(isActive: false, usesCartesia: true))
+        #expect(!DictationNotice.showsCartesiaNotice(isActive: false, usesCartesia: false))
+    }
+
+    @Test func retryActionsShowOnlyWhenRetryIsAvailableOnFailure() {
+        #expect(DictationNotice.showsRetryActions(canRetry: true, state: .failed("connection lost")))
+        #expect(!DictationNotice.showsRetryActions(canRetry: false, state: .failed("connection lost")))
+        #expect(!DictationNotice.showsRetryActions(canRetry: true, state: .recording))
+        #expect(!DictationNotice.showsRetryActions(canRetry: true, state: .stopping))
+        #expect(!DictationNotice.showsRetryActions(canRetry: true, state: .idle))
+    }
+
+    @Test func modelExposesRetryAndNoticeStateWithCallbacks() {
+        let model = NoteModel(
+            id: UUID(),
+            text: "",
+            collapsed: false,
+            isEditable: true,
+            themes: .fallback
+        )
+        #expect(!model.dictationShowsCartesiaNotice)
+        #expect(!model.dictationCanRetry)
+
+        var actions: [String] = []
+        model.retryDictation = { actions.append("retry") }
+        model.dismissRetry = { actions.append("dismiss") }
+        model.retryDictation()
+        model.dismissRetry()
+        #expect(actions == ["retry", "dismiss"])
+    }
 }

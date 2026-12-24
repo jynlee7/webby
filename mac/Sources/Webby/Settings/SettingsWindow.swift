@@ -2,6 +2,20 @@ import AppKit
 import SwiftUI
 import WebbyCore
 
+enum CartesiaSettingsText {
+    static let saveKey = "Save & Validate"
+    static let sendKeyterms = "Send keyterms"
+    static let reviewConsent = "Review consent"
+
+    static func saveKeyTitle(isValidating: Bool) -> String {
+        isValidating ? "Validating…" : saveKey
+    }
+
+    static func consentStatus(accepted: Bool) -> String {
+        accepted ? "Consent accepted" : "Consent not accepted"
+    }
+}
+
 /// The Settings window: a toolbar of panes. Step 3b has General; later steps add theirs
 /// as further tab items.
 @MainActor
@@ -20,6 +34,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let skins: SkinStore
     private let queryRules = QueryRulesSettingsModel()
     private let agent = AgentSettingsModel()
+    private let voice: VoiceSettingsModel
+    private let consent: CartesiaConsentModel
+    private let presentConsent: @MainActor () -> Void
     private let credentials: KeychainCredentialStore
     private var keyMonitor: Any?
     /// True while the recorder is for the agent shortcut rather than New Note.
@@ -34,10 +51,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         permission: AccessibilityPermission,
         chrome: ChromeSettingsModel,
         storedShortcutProblem: String?,
+        voice: VoiceSettingsModel,
+        consent: CartesiaConsentModel,
+        presentConsent: @escaping @MainActor () -> Void = {},
         credentials: KeychainCredentialStore = KeychainCredentialStore()
     ) {
         self.settings = settings
         self.chrome = chrome
+        self.voice = voice
+        self.consent = consent
+        self.presentConsent = presentConsent
         self.credentials = credentials
         self.notes = notes
         self.skins = skins
@@ -78,10 +101,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         chromeItem.image = NSImage(systemSymbolName: "puzzlepiece.extension", accessibilityDescription: nil)
         tabs.addTabViewItem(chromeItem)
 
-        let agentHosting = NSHostingController(rootView: AgentSettingsView(model: agent))
+        let agentHosting = NSHostingController(rootView: AgentSettingsView(
+            model: agent,
+            voice: voice,
+            consent: consent,
+            presentConsent: presentConsent
+        ))
         agentHosting.sizingOptions = [.preferredContentSize]
         let agentItem = NSTabViewItem(viewController: agentHosting)
-        agentItem.label = "AI"
+        agentItem.label = "Voice & AI"
         agentItem.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
         tabs.addTabViewItem(agentItem)
 
@@ -176,6 +204,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         queryRules.storageProblem = general.storageProblem
         refreshQueryRules()
         chrome.refresh()
+        voice.refresh()
+        consent.refresh()
     }
 
     // MARK: AI
@@ -596,6 +626,9 @@ final class AgentSettingsModel {
 
 private struct AgentSettingsView: View {
     @Bindable var model: AgentSettingsModel
+    @Bindable var voice: VoiceSettingsModel
+    let consent: CartesiaConsentModel
+    let presentConsent: @MainActor () -> Void
 
     var body: some View {
         Form {
@@ -617,6 +650,57 @@ private struct AgentSettingsView: View {
                         .foregroundStyle(model.keyFailed ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
                 }
                 Text("The key stays in the macOS Keychain. When you ask a question, it is sent only to Anthropic, with the question, the notes in scope (never notes kept away from AI) and the page you asked from.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section("Cartesia dictation") {
+                LabeledContent("Status") {
+                    Text(voice.hasKey ? "Saved in your Keychain" : "No key")
+                }
+                SecureField("API key", text: $voice.keyDraft, prompt: Text("Paste your key"))
+                    .onSubmit {
+                        Task { @MainActor in await voice.saveKey() }
+                    }
+                HStack {
+                    Button(CartesiaSettingsText.saveKeyTitle(isValidating: voice.isValidating)) {
+                        Task { @MainActor in await voice.saveKey() }
+                    }
+                    .disabled(voice.isValidating || voice.keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if voice.isValidating {
+                        ProgressView()
+                            .controlSize(.small)
+                            .accessibilityLabel("Validating Cartesia key")
+                    }
+                    Button("Remove Key", role: .destructive) { voice.removeKey() }
+                        .disabled(!voice.hasKey || voice.isValidating)
+                }
+                if let message = voice.keyMessage {
+                    Text(message)
+                        .font(.callout)
+                        .foregroundStyle(voice.keyFailed ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Toggle(CartesiaSettingsText.sendKeyterms, isOn: Binding(
+                    get: { voice.keytermsEnabled },
+                    set: { voice.setKeytermsEnabled($0) }
+                ))
+                Text(CartesiaConsent.keytermsNote)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let problem = voice.settingsProblem {
+                    Text(problem)
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                LabeledContent("Consent") {
+                    Text(CartesiaSettingsText.consentStatus(accepted: consent.hasAcceptedConsent))
+                }
+                Button(CartesiaSettingsText.reviewConsent) { presentConsent() }
+                Text("Without a key or consent, dictation stays on this Mac. With both, audio is sent to Cartesia for transcription.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
