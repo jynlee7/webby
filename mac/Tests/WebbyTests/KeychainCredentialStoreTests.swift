@@ -56,6 +56,21 @@ private final class MemorySecretStorage: SecretStorage, @unchecked Sendable {
         #expect(storage.accounts.isEmpty)
     }
 
+    @Test func savesReadsAndRemovesTheCartesiaKeyUnderItsAccount() async throws {
+        let storage = MemorySecretStorage()
+        let store = KeychainCredentialStore(storage: storage)
+
+        #expect(try await store.credential(for: .cartesiaAPIKey) == nil)
+        try store.save("  sk-cartesia-synthetic-key \n", for: .cartesiaAPIKey)
+        #expect(storage.accounts == ["cartesia": "sk-cartesia-synthetic-key"])
+        #expect(try await store.credential(for: .cartesiaAPIKey) == CredentialValue(secret: "sk-cartesia-synthetic-key"))
+        #expect(try await store.credential(for: .anthropicAPIKey) == nil)
+
+        try store.remove(.cartesiaAPIKey)
+        #expect(try await store.credential(for: .cartesiaAPIKey) == nil)
+        #expect(storage.accounts.isEmpty)
+    }
+
     @Test func rejectsEmptyOrBrokenKeysWithoutStoringThem() {
         let storage = MemorySecretStorage()
         let store = KeychainCredentialStore(storage: storage)
@@ -63,6 +78,8 @@ private final class MemorySecretStorage: SecretStorage, @unchecked Sendable {
         #expect(throws: CredentialProviderError.invalid(.anthropicAPIKey)) { try store.save("   ", for: .anthropicAPIKey) }
         #expect(throws: CredentialProviderError.invalid(.anthropicAPIKey)) { try store.save("sk-ant one", for: .anthropicAPIKey) }
         #expect(throws: CredentialProviderError.invalid(.cartesiaAccessToken)) { try store.save("token", for: .cartesiaAccessToken) }
+        #expect(KeychainCredentialStore.account(for: .cartesiaAPIKey) == "cartesia")
+        #expect(KeychainCredentialStore.account(for: .cartesiaAccessToken) == nil)
         #expect(storage.accounts.isEmpty)
     }
 

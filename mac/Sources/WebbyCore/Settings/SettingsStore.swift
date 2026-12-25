@@ -15,15 +15,15 @@ public enum SettingsError: Error, LocalizedError, Equatable {
     }
 }
 
-/// In-memory settings persisted to `settings.json` v2 (v1 files load with no removed built-in rules). Use from one actor; saves
-/// are explicit.
+/// In-memory settings persisted to `settings.json` v3 (v1 and v2 files load with defaults for
+/// fields added later). Use from one actor; saves are explicit.
 ///
 /// The file follows the same load outcomes as notes: a missing file is writable
 /// with defaults, a newer version or a read error is read-only with defaults in
 /// memory and the file left untouched, and a corrupt file is moved aside before
 /// defaults become writable.
 public final class SettingsStore {
-    public static let currentVersion = 2
+    public static let currentVersion = 3
 
     public let fileURL: URL
     public private(set) var settings: Settings

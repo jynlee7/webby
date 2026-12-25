@@ -1,4 +1,5 @@
 import Foundation
+internal import AVFAudio
 import Testing
 @testable import Webby
 import WebbyCore
@@ -29,7 +30,7 @@ private func makeNote(
 }
 
 @MainActor
-private final class FakeDictationController: DictationControlling {
+private final class FakeDictationController: DictationControlling, RetryableDictationControlling {
     var state: DictationController.State = .idle
     var onText: ((String) -> Void)?
     var onError: ((String) -> Void)?
@@ -39,6 +40,11 @@ private final class FakeDictationController: DictationControlling {
     var stopCount = 0
     var cancelCount = 0
     var emitsRecording = true
+    var stopState: DictationController.State?
+    var stopCanRetry = false
+    var canRetryLocal = false
+    var retryWithLocalCount = 0
+    var dismissRetryCount = 0
 
     func start() async {
         startCount += 1
@@ -50,11 +56,31 @@ private final class FakeDictationController: DictationControlling {
 
     func stop() async {
         stopCount += 1
+        guard let stopState else { return }
+        state = stopState
+        switch stopState {
+        case let .failed(message):
+            canRetryLocal = stopCanRetry
+            onStateChange?(stopState)
+            onError?(message)
+        default:
+            canRetryLocal = false
+            onStateChange?(stopState)
+        }
     }
 
     func cancel() {
         cancelCount += 1
         state = .idle
+    }
+
+    func retryWithLocal() async {
+        retryWithLocalCount += 1
+    }
+
+    func dismissRetry() {
+        dismissRetryCount += 1
+        canRetryLocal = false
     }
 
     func emitText(_ text: String) {
@@ -68,6 +94,108 @@ private final class FakeDictationController: DictationControlling {
 
     func emitError(_ message: String) {
         onError?(message)
+    }
+}
+
+@MainActor
+private final class ConsentCapture: DictationCapturing {
+    var isRunning = false
+    var startCount = 0
+    var stopCount = 0
+
+    func startCapture() throws {
+        startCount += 1
+        isRunning = true
+    }
+
+    func stopCapture() {
+        stopCount += 1
+        isRunning = false
+    }
+}
+
+private final class UnusedCartesiaClient: CartesiaSTTConnecting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _connectCalls = 0
+    private var _closeCalls = 0
+    private var _stopCalls = 0
+    private var _sendCalls = 0
+
+    var connectCalls: Int { lock.withLock { _connectCalls } }
+    var closeCalls: Int { lock.withLock { _closeCalls } }
+    var stopCalls: Int { lock.withLock { _stopCalls } }
+    var sendCalls: Int { lock.withLock { _sendCalls } }
+
+    func connect() async throws {
+        lock.withLock { _connectCalls += 1 }
+    }
+
+    func sendAudio(_ frame: PCMFrame) async throws {
+        lock.withLock { _sendCalls += 1 }
+    }
+
+    func nextEvent() async throws -> STTEvent? { nil }
+
+    func stopManual() async throws -> String {
+        lock.withLock { _stopCalls += 1 }
+        return ""
+    }
+
+    func close() async {
+        lock.withLock { _closeCalls += 1 }
+    }
+}
+
+@MainActor
+private final class ConsentLocalRecognizer: DictationRecognizing {
+    var onFinalText: ((String) -> Void)?
+    var onError: ((LocalSpeechError) -> Void)?
+    var appendedCount = 0
+    var cancelCount = 0
+    var finishSegments: [SpeechSegment] = []
+
+    func capability() -> SpeechCapability { .available }
+    func start(generation: Int) async -> Result<Void, LocalSpeechError> { .success(()) }
+
+    @discardableResult
+    func append(_ buffer: AVAudioPCMBuffer) -> Bool {
+        appendedCount += 1
+        return true
+    }
+
+    func finish() async -> [SpeechSegment] {
+        finishSegments
+    }
+
+    func cancel() {
+        cancelCount += 1
+    }
+}
+
+@MainActor
+private final class ConsentProbe {
+    var consentRequests = 0
+    var keyReads = 0
+    var keytermsCalls = 0
+    var factoryCalls = 0
+    var texts: [String] = []
+    var errors: [String] = []
+}
+
+private final class DictationTestSecretStorage: SecretStorage, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: String] = [:]
+
+    func read(account: String) throws -> String? {
+        lock.withLock { values[account] }
+    }
+
+    func write(_ secret: String, account: String) throws {
+        lock.withLock { values[account] = secret }
+    }
+
+    func delete(account: String) throws {
+        lock.withLock { values[account] = nil }
     }
 }
 
@@ -492,6 +620,7 @@ private final class ImportGate: @unchecked Sendable {
         h.controller.cancelDictationForTermination()
 
         #expect(h.dictation.cancelCount == 1)
+        #expect(h.dictation.dismissRetryCount == 1)
         #expect(model.dictationState == .idle)
         #expect(model.dictationStatusMessage == nil)
     }
@@ -551,5 +680,291 @@ private final class ImportGate: @unchecked Sendable {
         // Final text still appends to the committed editor text after the blur.
         h.dictation.emitText(" more")
         #expect(model.text == "start more")
+    }
+
+    @Test func cartesiaNoticeShowsOnlyWhileCartesiaIsActive() async throws {
+        let note = makeNote(text: "note")
+        let h = try makeHarness(notes: [note])
+        defer { h.close() }
+        h.controller.layout()
+        let model = try #require(h.controller.windows[note.id]?.model)
+        var usesCartesia = true
+        h.controller.dictationIsUsingCartesia = { usesCartesia }
+
+        model.startDictation()
+        await waitUntil { h.dictation.startCount == 1 && model.dictationState == .recording }
+        #expect(model.dictationShowsCartesiaNotice)
+        #expect(DictationNotice.showsCartesiaNotice(
+            isActive: model.isDictationActive,
+            usesCartesia: model.dictationShowsCartesiaNotice
+        ))
+
+        h.dictation.emitState(.stopping)
+        #expect(model.dictationShowsCartesiaNotice)
+        h.dictation.emitState(.idle)
+        #expect(!model.dictationShowsCartesiaNotice)
+        #expect(!model.dictationCanRetry)
+
+        usesCartesia = false
+        model.startDictation()
+        await waitUntil { h.dictation.startCount == 2 && model.dictationState == .recording }
+        #expect(!model.dictationShowsCartesiaNotice)
+        #expect(!DictationNotice.showsCartesiaNotice(
+            isActive: model.isDictationActive,
+            usesCartesia: model.dictationShowsCartesiaNotice
+        ))
+    }
+
+    @Test func cartesiaFailureSetsRetryAndExplicitRetryRunsOnce() async throws {
+        let note = makeNote(text: "start")
+        let h = try makeHarness(notes: [note])
+        defer { h.close() }
+        h.controller.layout()
+        let model = try #require(h.controller.windows[note.id]?.model)
+        h.controller.dictationIsUsingCartesia = { true }
+
+        model.startDictation()
+        await waitUntil { h.dictation.startCount == 1 && model.dictationState == .recording }
+        h.dictation.emitText(" kept")
+        #expect(model.text == "start kept")
+        #expect(model.dictationShowsCartesiaNotice)
+
+        h.dictation.emitState(.failed("connection lost"))
+        h.controller.receiveDictationRetryState(true)
+        #expect(model.dictationState == .failed("connection lost"))
+        #expect(model.dictationCanRetry)
+        #expect(!model.dictationShowsCartesiaNotice)
+        #expect(DictationNotice.showsRetryActions(canRetry: model.dictationCanRetry, state: model.dictationState))
+
+        model.retryDictation()
+        model.retryDictation()
+        await waitUntil { h.dictation.retryWithLocalCount == 1 }
+        #expect(h.dictation.retryWithLocalCount == 1)
+        #expect(!model.dictationCanRetry)
+        #expect(model.text == "start kept")
+
+        h.controller.receiveDictationRetryState(true)
+        #expect(model.dictationCanRetry)
+        model.dismissRetry()
+        #expect(h.dictation.dismissRetryCount == 1)
+        #expect(!model.dictationCanRetry)
+
+        h.controller.receiveDictationRetryState(true)
+        let focusBefore = model.focusRequest
+        model.typeInstead()
+        #expect(h.dictation.dismissRetryCount == 2)
+        #expect(!model.dictationCanRetry)
+        #expect(model.focusRequest == focusBefore + 1)
+        #expect(model.dictationStatusMessage == nil)
+        #expect(model.text == "start kept")
+    }
+
+    @Test func retryStateClearsOnSuccessCancelAndTargetLoss() async throws {
+        let note = makeNote(text: "note")
+        let h = try makeHarness(notes: [note])
+        defer { h.close() }
+        h.controller.layout()
+        let model = try #require(h.controller.windows[note.id]?.model)
+        h.controller.dictationIsUsingCartesia = { true }
+
+        model.startDictation()
+        await waitUntil { h.dictation.startCount == 1 && model.dictationState == .recording }
+        h.dictation.emitState(.failed("boom"))
+        h.controller.receiveDictationRetryState(true)
+        #expect(model.dictationCanRetry)
+        h.dictation.emitState(.idle)
+        #expect(!model.dictationCanRetry)
+        #expect(!model.dictationShowsCartesiaNotice)
+        h.dictation.emitText(" late")
+        #expect(model.text == "note")
+
+        model.startDictation()
+        await waitUntil { h.dictation.startCount == 2 && model.dictationState == .recording }
+        h.dictation.emitState(.failed("boom"))
+        h.controller.receiveDictationRetryState(true)
+        model.cancelDictation()
+        #expect(!model.dictationCanRetry)
+        #expect(model.dictationState == .idle)
+
+        model.startDictation()
+        await waitUntil { h.dictation.startCount == 3 && model.dictationState == .recording }
+        h.dictation.emitState(.failed("boom"))
+        h.controller.receiveDictationRetryState(true)
+        let dismissBefore = h.dictation.dismissRetryCount
+        model.onHide()
+        #expect(!model.dictationCanRetry)
+        #expect(h.dictation.dismissRetryCount == dismissBefore + 1)
+        #expect(h.controller.dictationTargetNote == nil)
+    }
+
+    @Test func consentRequiredOffersSheetAndStartsLocalWithoutConnectingCartesia() async throws {
+        let client = UnusedCartesiaClient()
+        let probe = ConsentProbe()
+        let session = CartesiaDictationSession(
+            hasConsent: { false },
+            keyLookup: {
+                probe.keyReads += 1
+                return CredentialValue(secret: "test-key")
+            },
+            keyterms: {
+                probe.keytermsCalls += 1
+                return ["Inbox"]
+            },
+            clientFactory: { _, _ in
+                probe.factoryCalls += 1
+                return client
+            }
+        )
+        let capture = ConsentCapture()
+        let recognizer = ConsentLocalRecognizer()
+        let controller = DictationController(
+            capture: capture,
+            recognizer: recognizer,
+            onText: { probe.texts.append($0) },
+            onError: { probe.errors.append($0) },
+            cartesia: session,
+            onRequiresConsent: { probe.consentRequests += 1 }
+        )
+
+        await controller.start()
+
+        #expect(controller.state == .recording)
+        #expect(probe.consentRequests == 1)
+        #expect(probe.keyReads == 1)
+        #expect(probe.keytermsCalls == 0)
+        #expect(probe.factoryCalls == 0)
+        #expect(client.connectCalls == 0)
+        #expect(client.sendCalls == 0)
+        #expect(capture.startCount == 1)
+        #expect(recognizer.appendedCount == 0)
+        #expect(probe.errors.isEmpty)
+
+        recognizer.finishSegments = [SpeechSegment(generation: 1, text: "local")]
+        await controller.stop()
+
+        #expect(controller.state == .idle)
+        #expect(capture.stopCount == 1)
+        #expect(probe.texts == ["local"])
+        #expect(client.stopCalls == 0)
+        #expect(client.sendCalls == 0)
+        #expect(client.closeCalls == 0)
+    }
+
+    @Test func failedCartesiaStopRetainsRetryStateAndTargetUntilResolved() async throws {
+        let note = makeNote(text: "start")
+        let h = try makeHarness(notes: [note])
+        defer { h.close() }
+        h.controller.layout()
+        let model = try #require(h.controller.windows[note.id]?.model)
+        h.controller.dictationIsUsingCartesia = { true }
+
+        model.startDictation()
+        await waitUntil { h.dictation.startCount == 1 && model.dictationState == .recording }
+        h.dictation.stopState = .failed("connection lost")
+        h.dictation.stopCanRetry = true
+        model.stopDictation()
+        await waitUntil {
+            h.dictation.stopCount == 1 && model.dictationState == .failed("connection lost")
+        }
+
+        #expect(model.dictationState == .failed("connection lost"))
+        #expect(model.dictationStatusMessage == "connection lost")
+        #expect(model.dictationCanRetry)
+        #expect(!model.dictationShowsCartesiaNotice)
+        #expect(h.controller.dictationTargetNote?.id == note.id)
+
+        model.retryDictation()
+        await waitUntil { h.dictation.retryWithLocalCount == 1 }
+        #expect(h.dictation.retryWithLocalCount == 1)
+        #expect(!model.dictationCanRetry)
+
+        // A successful retry ends in idle and releases the retained target.
+        h.dictation.emitState(.idle)
+        #expect(model.dictationState == .idle)
+        #expect(h.controller.dictationTargetNote == nil)
+
+        // A later failed stop keeps the target for dismiss/type instead.
+        h.dictation.stopState = nil
+        model.startDictation()
+        await waitUntil { h.dictation.startCount == 2 && model.dictationState == .recording }
+        h.dictation.stopState = .failed("again")
+        h.dictation.stopCanRetry = true
+        model.stopDictation()
+        await waitUntil { h.dictation.stopCount == 2 && model.dictationState == .failed("again") }
+        #expect(model.dictationCanRetry)
+        #expect(h.controller.dictationTargetNote?.id == note.id)
+
+        let dismissBefore = h.dictation.dismissRetryCount
+        model.dismissRetry()
+        #expect(h.dictation.dismissRetryCount == dismissBefore + 1)
+        #expect(!model.dictationCanRetry)
+        #expect(h.controller.dictationTargetNote?.id == note.id)
+
+        // Cancel still clears the failed target and retry state.
+        h.dictation.stopState = nil
+        model.startDictation()
+        await waitUntil { h.dictation.startCount == 3 && model.dictationState == .recording }
+        h.dictation.stopState = .failed("third")
+        h.dictation.stopCanRetry = true
+        model.stopDictation()
+        await waitUntil { h.dictation.stopCount == 3 && model.dictationState == .failed("third") }
+        #expect(model.dictationCanRetry)
+
+        model.cancelDictation()
+        #expect(h.dictation.cancelCount >= 1)
+        #expect(model.dictationState == .idle)
+        #expect(!model.dictationCanRetry)
+        #expect(h.controller.dictationTargetNote == nil)
+    }
+
+
+    @Test func cartesiaSettingsKeytermsValidationAndConsentReview() async throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent("settings.json")
+        let settings = SettingsStore(fileURL: fileURL)
+        let storage = DictationTestSecretStorage()
+        let credentials = KeychainCredentialStore(storage: storage)
+        let validator = CartesiaKeyValidator(transport: { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: nil
+            )!
+            return (Data(), response)
+        })
+        let voice = VoiceSettingsModel(settings: settings, credentials: credentials, validator: validator)
+        let consent = CartesiaConsentModel(settings: settings)
+
+        #expect(!voice.keytermsEnabled)
+        voice.setKeytermsEnabled(true)
+        #expect(voice.keytermsEnabled)
+        #expect(settings.settings.cartesiaKeytermsEnabled)
+
+        voice.keyDraft = "  sk-cartesia-test  \n"
+        await voice.saveKey()
+        #expect(voice.hasKey)
+        #expect(voice.keyDraft.isEmpty)
+        #expect(voice.keyMessage == "Saved in your Keychain.")
+        #expect(!voice.keyFailed)
+        #expect(CartesiaSettingsText.saveKeyTitle(isValidating: false) == "Save & Validate")
+        #expect(CartesiaSettingsText.saveKeyTitle(isValidating: true) == "Validating…")
+
+        #expect(!consent.hasAcceptedConsent)
+        #expect(CartesiaSettingsText.consentStatus(accepted: consent.hasAcceptedConsent) == "Consent not accepted")
+        #expect(!consent.requestConsentIfNeeded())
+        #expect(consent.isPresented)
+        #expect(consent.accept())
+        #expect(consent.hasAcceptedConsent)
+        #expect(CartesiaSettingsText.consentStatus(accepted: consent.hasAcceptedConsent) == "Consent accepted")
+        #expect(consent.requestConsentIfNeeded())
+        #expect(!consent.isPresented)
+
+        // Review reopens the sheet even after acceptance without revoking consent.
+        consent.isPresented = true
+        consent.cancel()
+        #expect(!consent.isPresented)
+        #expect(consent.hasAcceptedConsent)
     }
 }

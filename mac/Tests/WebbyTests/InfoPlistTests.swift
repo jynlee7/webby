@@ -72,5 +72,11 @@ import WebbyCore
 
         #expect(!microphone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         #expect(!speech.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        #expect(microphone.lowercased().contains("on-device"))
+        #expect(microphone.lowercased().contains("cartesia"))
+        #expect(microphone.lowercased().contains("consent"))
+        #expect(speech.lowercased().contains("on-device"))
+        #expect(speech.lowercased().contains("cartesia"))
+        #expect(speech.lowercased().contains("consent"))
     }
 }

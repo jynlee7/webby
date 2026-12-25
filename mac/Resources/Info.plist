@@ -76,8 +76,8 @@
 		</dict>
 	</array>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Webby uses the microphone so you can dictate text into your notes.</string>
+	<string>Webby uses the microphone for dictation. On-device dictation keeps audio on this Mac; Cartesia dictation sends audio to Cartesia only after you consent.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Webby uses speech recognition to turn dictated speech into text in your notes.</string>
+	<string>Webby uses on-device speech recognition for dictation. With your consent, Webby can instead send dictation audio to Cartesia for transcription.</string>
 </dict>
 </plist>
