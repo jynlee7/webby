@@ -28,6 +28,7 @@ public struct CompiledNote: Equatable, Sendable {
     public let title: String
     public let body: String
     public let createdAt: Date
+    public let updatedAt: Date
     public let isPinned: Bool
     public let isHidden: Bool
     public let isCollapsed: Bool
@@ -47,12 +48,14 @@ public struct CompiledNote: Equatable, Sendable {
         isExcludedFromAgent: Bool,
         tags: [String],
         noteLink: CompiledLink,
-        pageLink: CompiledLink?
+        pageLink: CompiledLink?,
+        updatedAt: Date? = nil
     ) {
         self.id = id
         self.title = title
         self.body = body
         self.createdAt = createdAt
+        self.updatedAt = updatedAt ?? createdAt
         self.isPinned = isPinned
         self.isHidden = isHidden
         self.isCollapsed = isCollapsed
@@ -97,11 +100,20 @@ public struct CompiledDocument: Equatable, Sendable {
 
     public let scope: Scope
     public let title: String
+    /// The display name of the workspace that owns this document, independent
+    /// of whether `title` names the workspace or a page.
+    public let workspaceTitle: String
     public let sections: [CompiledSection]
 
-    public init(scope: Scope, title: String, sections: [CompiledSection]) {
+    public init(
+        scope: Scope,
+        title: String,
+        sections: [CompiledSection],
+        workspaceTitle: String? = nil
+    ) {
         self.scope = scope
         self.title = title
+        self.workspaceTitle = workspaceTitle ?? Self.defaultWorkspaceTitle(for: scope)
         self.sections = sections
     }
 
@@ -118,10 +130,12 @@ public struct CompiledDocument: Equatable, Sendable {
             anchors: eligible.compactMap(\.anchor)
         )
         let sections = workspaceSections(eligible, queryRules: rules)
+        let workspaceTitle = displayName(for: destination, workspaces: workspaces)
         return CompiledDocument(
             scope: .workspace(destination),
-            title: displayName(for: destination, workspaces: workspaces),
-            sections: sections
+            title: workspaceTitle,
+            sections: sections,
+            workspaceTitle: workspaceTitle
         )
     }
 
@@ -145,7 +159,8 @@ public struct CompiledDocument: Equatable, Sendable {
         return CompiledDocument(
             scope: .page(destination, page),
             title: page.description,
-            sections: sections
+            sections: sections,
+            workspaceTitle: displayName(for: destination, workspaces: workspaces)
         )
     }
 }
@@ -162,6 +177,20 @@ private extension CompiledDocument {
             LibraryEligibility.isOrdinary(note)
                 && !note.ephemeral
                 && WorkspaceResolver.resolve(note, workspaces: workspaces) == destination
+        }
+    }
+
+    static func defaultWorkspaceTitle(for scope: Scope) -> String {
+        switch scope {
+        case .workspace(let destination), .page(let destination, _):
+            switch destination {
+            case .inbox:
+                return "Inbox"
+            case let .implicit(key):
+                return key.displayName
+            case .record:
+                return "Workspace"
+            }
         }
     }
 
@@ -440,7 +469,8 @@ extension CompiledDocument {
                 isExcludedFromAgent: note.excludedFromAgent,
                 tags: Tags.parse(note.text).map(\.name),
                 noteLink: CompiledLink(title: "Open note", url: NoteLink.url(for: note.id)),
-                pageLink: pageLink(for: note, queryRules: queryRules)
+                pageLink: pageLink(for: note, queryRules: queryRules),
+                updatedAt: note.updatedAt
             )
         }
     }
