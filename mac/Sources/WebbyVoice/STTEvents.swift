@@ -27,6 +27,8 @@ public enum STTEvent: Equatable, Sendable {
 /// - `{"type":"turn.update","transcript":"..."}`
 /// - `{"type":"turn.eager_end"}`
 /// - `{"type":"turn.end","transcript":"..."}`
+/// - `{"type":"flush_done"}` (or plain text `flush_done`)
+/// - `{"type":"done"}` (or plain text `done`)
 /// - `{"type":"error","message":"..."}` (or `"error":"..."`)
 ///
 /// Plain-text control frames on the manual endpoint: `flush_done`, `done`.
@@ -73,6 +75,10 @@ public enum STTEventParser {
                 return .turnEagerEnd
             case "turn.end":
                 return .turnEnd(transcript: raw.transcript ?? raw.text ?? "")
+            case "flush_done":
+                return .flushDone
+            case "done":
+                return .done
             case "error":
                 return .error(raw.message ?? raw.error ?? "unknown error")
             default:

@@ -231,6 +231,8 @@ private func queryValues(_ url: URL, name: String) -> [String] {
     #expect(parse(.text(#"{"type":"turn.end","transcript":"final"}"#)) == .turnEnd(transcript: "final"))
     #expect(parse(.text(#"{"type":"error","message":"bad request"}"#)) == .error("bad request"))
     #expect(parse(.text(#"{"type":"error","error":"denied"}"#)) == .error("denied"))
+    #expect(parse(.text(#"{"type":"flush_done"}"#)) == .flushDone)
+    #expect(parse(.text(#"{"type":"done"}"#)) == .done)
 }
 
 @Test func parsesPlainControlFramesAndUnknowns() {
@@ -370,6 +372,27 @@ private func queryValues(_ url: URL, name: String) -> [String] {
         "receiveEnd",
         "close",
     ])
+}
+
+@Test func manualStopAcceptsJSONFinalizationAcknowledgments() async throws {
+    let fake = FakeTransport()
+    let client = CartesiaSTTClient(mode: .manual, apiKey: testKey, transport: fake)
+    try await client.connect()
+
+    // Cartesia sends JSON objects for finalization acknowledgments on the live socket.
+    fake.enqueue(.text(#"{"type":"transcript","text":"Hello","is_final":true}"#))
+    fake.enqueue(.text(#"{"type":"flush_done"}"#))
+    fake.enqueue(.text(#"{"type":"transcript","text":" world","is_final":true}"#))
+    fake.enqueue(.text(#"{"type":"done"}"#))
+    fake.enqueueEnd()
+
+    let text = try await client.stopManual()
+
+    #expect(text == "Hello world")
+    let sends = fake.recordedSends
+    #expect(sends.count == 2)
+    #expect(sends[0] == .text("finalize"))
+    #expect(sends[1] == .text("close"))
 }
 
 @Test func manualStopThrowsOnErrorEventAndDoesNotSendClose() async throws {
