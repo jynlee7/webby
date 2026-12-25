@@ -26,12 +26,48 @@ final class ExportController {
 
     enum ExportError: LocalizedError, Equatable {
         case destinationExists(URL)
+        case folderDestinationExists(URL)
+        case invalidFolderEntryPath(String)
+        case folderExportRequiresWorkspace
 
         var errorDescription: String? {
             switch self {
             case .destinationExists(let url):
                 return "A file already exists at \(url.path)."
+            case .folderDestinationExists(let url):
+                return "A file or folder already exists at \(url.path). Webby did not modify it; choose another location or remove it before exporting."
+            case .invalidFolderEntryPath(let path):
+                return "The folder export contains an invalid relative path: \(path)."
+            case .folderExportRequiresWorkspace:
+                return "Folder Markdown export requires a workspace selection."
             }
+        }
+    }
+
+    /// The destination choices for the workspace Markdown export sheet.
+    enum WorkspaceMarkdownDestination: String, CaseIterable, Equatable, Sendable {
+        case singleFile
+        case folderPerPage
+    }
+
+    /// Pure UI defaults for the workspace Markdown export sheet.
+    ///
+    /// Single-file output and no front matter are the defaults; folder export is
+    /// selected only when the person explicitly chooses it.
+    struct WorkspaceMarkdownExportRequest: Equatable, Sendable {
+        var destination: WorkspaceMarkdownDestination = .singleFile
+        var includeFrontMatter: Bool = false
+
+        init(
+            destination: WorkspaceMarkdownDestination = .singleFile,
+            includeFrontMatter: Bool = false
+        ) {
+            self.destination = destination
+            self.includeFrontMatter = includeFrontMatter
+        }
+
+        var markdownOptions: MarkdownExportOptions {
+            MarkdownExportOptions(includeFrontMatter: includeFrontMatter)
         }
     }
 
@@ -66,6 +102,7 @@ final class ExportController {
     typealias PDFRenderer = @MainActor (String, URL) async throws -> Void
     typealias Writer = @MainActor (Data, URL, Bool) throws -> Void
     typealias OverwriteConfirmation = @MainActor (URL) -> Bool
+    typealias FolderParentPicker = @MainActor (String) -> URL?
 
     private let model: LibraryModel
     private let commitDrafts: @MainActor () -> Void
@@ -75,6 +112,8 @@ final class ExportController {
     private let pdfRenderer: PDFRenderer?
     private let writer: Writer
     private let confirmOverwrite: OverwriteConfirmation
+    private let folderParentPicker: FolderParentPicker
+    private let folderWriter: MarkdownFolderWriter
 
     init(
         model: LibraryModel,
@@ -84,7 +123,9 @@ final class ExportController {
         pdfSavePanel: @escaping PDFSavePanelProvider = ExportController.presentPDFSavePanel,
         pdfRenderer: PDFRenderer? = CompiledPDFRenderer.render,
         writer: @escaping Writer = ExportController.writeAtomically,
-        confirmOverwrite: @escaping OverwriteConfirmation = { _ in true }
+        confirmOverwrite: @escaping OverwriteConfirmation = { _ in true },
+        folderParentPicker: @escaping FolderParentPicker = ExportController.presentFolderParentPanel,
+        folderWriter: MarkdownFolderWriter = MarkdownFolderWriter()
     ) {
         self.model = model
         self.commitDrafts = commitDrafts
@@ -94,6 +135,8 @@ final class ExportController {
         self.pdfRenderer = pdfRenderer
         self.writer = writer
         self.confirmOverwrite = confirmOverwrite
+        self.folderParentPicker = folderParentPicker
+        self.folderWriter = folderWriter
     }
 
     /// Builds the file contents and deterministic name. Drafts are committed before
@@ -101,7 +144,8 @@ final class ExportController {
     func makeDocument(
         selection: LibraryExportSelection,
         format: Format,
-        includeCanonicalSourceURLs: Bool = false
+        includeCanonicalSourceURLs: Bool = false,
+        markdownOptions: MarkdownExportOptions = MarkdownExportOptions()
     ) throws -> Document {
         commitDrafts()
         let snapshot = snapshot()
@@ -140,7 +184,7 @@ final class ExportController {
             let rendered: String
             switch format {
             case .markdown:
-                rendered = MarkdownRenderer.render(document)
+                rendered = MarkdownRenderer.render(document, options: markdownOptions)
             case .html:
                 rendered = HTMLRenderer.render(document)
             case .json:
@@ -160,13 +204,15 @@ final class ExportController {
     func export(
         selection: LibraryExportSelection,
         format: Format,
-        includeCanonicalSourceURLs: Bool = false
+        includeCanonicalSourceURLs: Bool = false,
+        markdownOptions: MarkdownExportOptions = MarkdownExportOptions()
     ) throws -> URL? {
         model.importStatus = nil
         let document = try makeDocument(
             selection: selection,
             format: format,
-            includeCanonicalSourceURLs: includeCanonicalSourceURLs
+            includeCanonicalSourceURLs: includeCanonicalSourceURLs,
+            markdownOptions: markdownOptions
         )
         guard let url = savePanel(document.filename, format) else { return nil }
 
@@ -184,16 +230,96 @@ final class ExportController {
     func run(
         selection: LibraryExportSelection,
         format: Format,
-        includeCanonicalSourceURLs: Bool = false
+        includeCanonicalSourceURLs: Bool = false,
+        markdownOptions: MarkdownExportOptions = MarkdownExportOptions()
     ) {
         do {
             _ = try export(
                 selection: selection,
                 format: format,
-                includeCanonicalSourceURLs: includeCanonicalSourceURLs
+                includeCanonicalSourceURLs: includeCanonicalSourceURLs,
+                markdownOptions: markdownOptions
             )
         } catch {
             Self.present(error: error)
+        }
+    }
+
+    /// Plans and writes a workspace folder export into a user-selected parent.
+    ///
+    /// Drafts are committed and the immutable snapshot is captured on the main
+    /// actor before any planning or file work leaves it. Planning and writing run
+    /// off the main actor, and cancellation removes only the owned staging folder.
+    @discardableResult
+    func exportFolder(
+        selection: LibraryExportSelection,
+        options: MarkdownExportOptions = MarkdownExportOptions()
+    ) async throws -> URL? {
+        model.importStatus = nil
+        guard case .workspace(let destination) = selection else {
+            throw ExportError.folderExportRequiresWorkspace
+        }
+
+        commitDrafts()
+        let captured = snapshot()
+        guard let folderName = Self.folderName(for: selection, snapshot: captured) else {
+            throw ExportError.folderExportRequiresWorkspace
+        }
+        guard let parent = folderParentPicker(folderName) else { return nil }
+        let target = parent.appendingPathComponent(folderName, isDirectory: true)
+
+        let notes = captured.notes
+        let workspaces = captured.workspaces
+        let queryRules = captured.queryRules
+        model.exportStatus = "Exporting \(folderName)..."
+
+        do {
+            try Task.checkCancellation()
+            let plan = await Task.detached(priority: .userInitiated) {
+                MarkdownFolderExport.plan(
+                    destination: destination,
+                    notes: notes,
+                    workspaces: workspaces,
+                    queryRules: queryRules,
+                    options: options
+                )
+            }.value
+            try Task.checkCancellation()
+
+            let writer = folderWriter
+            let writeTask = Task.detached(priority: .userInitiated) {
+                try writer.write(plan, to: target)
+            }
+            let url = try await withTaskCancellationHandler {
+                if Task.isCancelled {
+                    writeTask.cancel()
+                }
+                return try await writeTask.value
+            } onCancel: {
+                writeTask.cancel()
+            }
+
+            model.exportStatus = "Exported \(folderName)"
+            return url
+        } catch {
+            model.exportStatus = nil
+            throw error
+        }
+    }
+
+    /// Async UI entry point for workspace folder Markdown export.
+    func runFolder(
+        selection: LibraryExportSelection,
+        options: MarkdownExportOptions = MarkdownExportOptions()
+    ) {
+        Task { @MainActor in
+            do {
+                _ = try await exportFolder(selection: selection, options: options)
+            } catch is CancellationError {
+                // Cancelling leaves no partial folder and needs no alert.
+            } catch {
+                Self.present(error: error)
+            }
         }
     }
 
@@ -205,7 +331,7 @@ final class ExportController {
         let document = compiledDocument(for: selection, snapshot: snapshot)
         return PDFDocument(
             html: HTMLRenderer.render(document),
-            filename: "\(filenameBase(for: selection, snapshot: snapshot)).pdf"
+            filename: "\(Self.filenameBase(for: selection, snapshot: snapshot)).pdf"
         )
     }
 
@@ -267,6 +393,17 @@ final class ExportController {
         panel.isExtensionHidden = false
         panel.allowsOtherFileTypes = false
         panel.allowedFileTypes = ["pdf"]
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    static func presentFolderParentPanel(folderName: String) -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Export Here"
+        panel.message = "Choose where Webby will create the \(folderName) folder."
         return panel.runModal() == .OK ? panel.url : nil
     }
 
@@ -396,22 +533,32 @@ final class ExportController {
 
     // MARK: - Filenames
 
+    /// The deterministic folder name for a workspace folder export, using the
+    /// same base as the single-file name without the `.md` extension.
+    static func folderName(
+        for selection: LibraryExportSelection,
+        snapshot: LibraryModel.ExportSnapshot
+    ) -> String? {
+        guard case .workspace = selection else { return nil }
+        return Self.filenameBase(for: selection, snapshot: snapshot)
+    }
+
     private func filename(
         for selection: LibraryExportSelection,
         format: Format,
         snapshot: LibraryModel.ExportSnapshot
     ) -> String {
-        "\(filenameBase(for: selection, snapshot: snapshot)).\(format.fileExtension)"
+        "\(Self.filenameBase(for: selection, snapshot: snapshot)).\(format.fileExtension)"
     }
 
-    private func filenameBase(
+    private static func filenameBase(
         for selection: LibraryExportSelection,
         snapshot: LibraryModel.ExportSnapshot
     ) -> String {
         let base: String
         switch selection {
         case .workspace(let destination):
-            base = Self.slug(workspaceName(for: destination, snapshot: snapshot)) + "-workspace"
+            base = Self.slug(Self.workspaceName(for: destination, snapshot: snapshot)) + "-workspace"
         case .page(_, let page):
             base = Self.slug(page.host + page.path) + "-page"
         case .all:
@@ -422,7 +569,7 @@ final class ExportController {
         return "webby-\(base)"
     }
 
-    private func workspaceName(
+    private static func workspaceName(
         for destination: WorkspaceDestination,
         snapshot: LibraryModel.ExportSnapshot
     ) -> String {
@@ -472,5 +619,121 @@ final class ExportController {
             }
         }
         return output.isEmpty ? "notes" : output
+    }
+}
+
+
+/// Writes a planned Markdown folder export through an exclusively owned staging
+/// directory and publishes it only by moving to a non-existent target.
+///
+/// Every failure or cancellation removes only the staging directory this writer
+/// created; an existing target is refused before staging and remains untouched.
+struct MarkdownFolderWriter: Sendable {
+    typealias EntryWriter = @Sendable (MarkdownFolderEntry, URL) throws -> Void
+    typealias BeforePublishHook = @Sendable (_ staging: URL, _ target: URL) throws -> Void
+    typealias CancellationCheck = @Sendable () -> Bool
+
+    private let isCancelled: CancellationCheck
+    private let writeEntry: EntryWriter
+    private let beforePublish: BeforePublishHook
+
+    init(
+        isCancelled: @escaping CancellationCheck = { Task.isCancelled },
+        writeEntry: @escaping EntryWriter = { entry, url in
+            try entry.data.write(to: url, options: .atomic)
+        },
+        beforePublish: @escaping BeforePublishHook = { _, _ in }
+    ) {
+        self.isCancelled = isCancelled
+        self.writeEntry = writeEntry
+        self.beforePublish = beforePublish
+    }
+
+    @discardableResult
+    func write(_ plan: MarkdownFolderPlan, to target: URL) throws -> URL {
+        let manager = FileManager.default
+        if targetExists(target, manager: manager) {
+            throw ExportController.ExportError.folderDestinationExists(target)
+        }
+
+        let parent = target.deletingLastPathComponent()
+        let staging = parent.appendingPathComponent(
+            ".\(target.lastPathComponent).staging-\(UUID().uuidString)",
+            isDirectory: true
+        )
+
+        var ownsStaging = false
+        do {
+            try manager.createDirectory(at: staging, withIntermediateDirectories: false)
+            ownsStaging = true
+
+            for entry in plan.entries {
+                try checkCancellation()
+                let url = try destinationURL(for: entry, in: staging)
+                let directory = url.deletingLastPathComponent()
+                if directory.standardizedFileURL.path != staging.standardizedFileURL.path {
+                    try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+                }
+                try writeEntry(entry, url)
+            }
+
+            try checkCancellation()
+            try beforePublish(staging, target)
+            try checkCancellation()
+            try manager.moveItem(at: staging, to: target)
+            ownsStaging = false
+            return target
+        } catch {
+            if ownsStaging {
+                try? manager.removeItem(at: staging)
+            }
+            throw error
+        }
+    }
+
+    private func checkCancellation() throws {
+        if isCancelled() {
+            throw CancellationError()
+        }
+    }
+
+    private func targetExists(_ target: URL, manager: FileManager) -> Bool {
+        if manager.fileExists(atPath: target.path) {
+            return true
+        }
+        // fileExists follows symlinks, so detect a dangling symlink explicitly.
+        if (try? manager.destinationOfSymbolicLink(atPath: target.path)) != nil {
+            return true
+        }
+        return false
+    }
+
+    private func destinationURL(for entry: MarkdownFolderEntry, in staging: URL) throws -> URL {
+        let relativePath = entry.relativePath
+        guard !entry.pathComponents.isEmpty else {
+            throw ExportController.ExportError.invalidFolderEntryPath(relativePath)
+        }
+
+        var url = staging
+        for component in entry.pathComponents {
+            guard !component.isEmpty,
+                  component != ".",
+                  component != "..",
+                  !component.hasPrefix("."),
+                  !component.contains("/"),
+                  !component.contains("\\"),
+                  !component.contains("\0")
+            else {
+                throw ExportController.ExportError.invalidFolderEntryPath(relativePath)
+            }
+            url.appendPathComponent(component, isDirectory: false)
+        }
+
+        let rootPath = staging.standardizedFileURL.path
+        let destinationPath = url.standardizedFileURL.path
+        guard destinationPath.hasPrefix(rootPath + "/") else {
+            throw ExportController.ExportError.invalidFolderEntryPath(relativePath)
+        }
+        return url
     }
 }

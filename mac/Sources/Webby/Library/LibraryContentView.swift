@@ -318,12 +318,13 @@ private struct LibraryCompiledPane: View {
 private struct LibraryExportMenu: View {
     let model: LibraryModel
     let exportController: ExportController
+    @State private var workspaceMarkdownContext: WorkspaceMarkdownExportContext?
 
     var body: some View {
         Menu {
             if let selection = model.workspaceExportSelection {
                 Button("Workspace as Markdown...") {
-                    exportController.run(selection: selection, format: .markdown)
+                    workspaceMarkdownContext = WorkspaceMarkdownExportContext(selection: selection)
                 }
                 Button("Workspace as HTML...") {
                     exportController.run(selection: selection, format: .html)
@@ -386,6 +387,132 @@ private struct LibraryExportMenu: View {
             Label("Export", systemImage: "square.and.arrow.up")
         }
         .accessibilityHint("Exports the current workspace, page, selected notes or all notes.")
+        .sheet(item: $workspaceMarkdownContext) { context in
+            WorkspaceMarkdownExportSheet(
+                selection: context.selection,
+                exportController: exportController
+            )
+        }
+    }
+}
+
+private struct WorkspaceMarkdownExportContext: Identifiable {
+    let id = UUID()
+    let selection: LibraryExportSelection
+}
+
+/// Options for the workspace Markdown export. Single file without front matter
+/// remains the default, and the existing single-file save path is used unless
+/// the person chooses a folder per page.
+private struct WorkspaceMarkdownExportSheet: View {
+    let selection: LibraryExportSelection
+    let exportController: ExportController
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var request = ExportController.WorkspaceMarkdownExportRequest()
+    @State private var exportTask: Task<Void, Never>?
+    @State private var isExporting = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Export Workspace as Markdown")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+
+            Picker("Destination", selection: $request.destination) {
+                Text("Single file").tag(ExportController.WorkspaceMarkdownDestination.singleFile)
+                Text("Folder per page").tag(ExportController.WorkspaceMarkdownDestination.folderPerPage)
+            }
+            .pickerStyle(.radioGroup)
+            .accessibilityLabel("Markdown destination")
+            .accessibilityHint("Single file writes one Markdown file. Folder per page writes one file per page and a manifest.")
+            .disabled(isExporting)
+
+            Toggle("Include YAML front matter", isOn: $request.includeFrontMatter)
+                .accessibilityLabel("Include YAML front matter")
+                .accessibilityHint("Adds title, workspace, tags and dates to the top of exported Markdown files.")
+                .disabled(isExporting)
+
+            if isExporting {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Exporting folder\u{2026}")
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Exporting folder")
+            }
+
+            HStack {
+                Spacer()
+                Button(isExporting ? "Cancel Export" : "Cancel", role: .cancel) {
+                    cancelOrDismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel(isExporting ? "Cancel export" : "Cancel")
+
+                Button("Export") {
+                    startExport()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(isExporting)
+                .accessibilityLabel("Export workspace as Markdown")
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+        .onDisappear {
+            // Dismissing while a folder export is writing cancels it; the writer
+            // removes its staging folder and never publishes a partial result.
+            exportTask?.cancel()
+        }
+    }
+
+    private func cancelOrDismiss() {
+        if isExporting {
+            exportTask?.cancel()
+        } else {
+            dismiss()
+        }
+    }
+
+    private func startExport() {
+        guard !isExporting else { return }
+        let markdownOptions = request.markdownOptions
+        switch request.destination {
+        case .singleFile:
+            exportController.run(
+                selection: selection,
+                format: .markdown,
+                markdownOptions: markdownOptions
+            )
+            dismiss()
+
+        case .folderPerPage:
+            isExporting = true
+            exportTask = Task { @MainActor in
+                do {
+                    let url = try await exportController.exportFolder(
+                        selection: selection,
+                        options: markdownOptions
+                    )
+                    isExporting = false
+                    exportTask = nil
+                    if url != nil {
+                        dismiss()
+                    }
+                } catch is CancellationError {
+                    isExporting = false
+                    exportTask = nil
+                    dismiss()
+                } catch {
+                    isExporting = false
+                    exportTask = nil
+                    ExportController.present(error: error)
+                }
+            }
+        }
     }
 }
 
